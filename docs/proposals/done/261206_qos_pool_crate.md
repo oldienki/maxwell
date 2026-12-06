@@ -5,8 +5,8 @@
 
 - **Author:** Antigravity (agent session)
 - **Created:** 2026-12-06
-- **Status:** created
-- **Implemented:** —
+- **Status:** implemented
+- **Implemented:** 2026-12-06
 
 ## 1. Summary
 
