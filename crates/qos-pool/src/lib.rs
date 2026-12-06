@@ -1,3 +1,5 @@
+#[allow(dead_code)]
+mod allocator;
 mod error;
 mod types;
 
