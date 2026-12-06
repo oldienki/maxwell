@@ -69,7 +69,7 @@ where
         }
     }
 
-    pub(crate) fn release_ref(&self, id: ClassId) {
+    pub fn release_ref(&self, id: ClassId) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.alloc.release_ref(id);
     }
@@ -249,22 +249,32 @@ where
         Ok(Self { inner })
     }
 
-    /// Allocates or reuses an HTB class for the specified limits, WAN scope, and client key.
     pub async fn allocate(
         &self,
         qos: Qos,
         wans: Option<&[WanId]>,
         client: Option<K>,
     ) -> Result<QosToken<K>, PoolError> {
+        let class_id = self.allocate_ref(qos, wans, client).await?;
+        Ok(QosToken {
+            class_id: class_id,
+            pool: Arc::clone(&self.inner),
+        })
+    }
+
+    /// Allocates or reuses an HTB class for the specified limits, WAN scope, and client key.
+    pub async fn allocate_ref(
+        &self,
+        qos: Qos,
+        wans: Option<&[WanId]>,
+        client: Option<K>,
+    ) -> Result<Option<ClassId>, PoolError> {
         if self.inner.shutdown.load(Ordering::Acquire) {
             return Err(PoolError::Shutdown);
         }
         qos.validate()?;
         if qos.is_unlimited() {
-            return Ok(QosToken {
-                class_id: None,
-                pool: Arc::clone(&self.inner),
-            });
+            return Ok(None);
         }
 
         let scope = WanScope::from_opt(wans);
@@ -456,10 +466,7 @@ where
             }
         };
 
-        Ok(QosToken {
-            class_id: Some(class_id),
-            pool: Arc::clone(&self.inner),
-        })
+        Ok(Some(class_id))
     }
 
     /// Dynamically updates default WAN interfaces and reconciles affected interfaces.

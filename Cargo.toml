@@ -4,18 +4,20 @@ members = [
     "crates/core",
     "crates/wildcard-dns",
     "crates/nlink-tc",
+    "crates/nlink-nft",
     "crates/qos-pool",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.3"
 edition = "2024"
-authors = ["Oldie Enki <the@oldienki.xyz>"]
+authors = ["Alexey Sudachen <the@oldienki.xyz>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/oldienki/maxwell"
 rust-version = "1.85"
 
 [workspace.dependencies]
+nlink-nft = { path = "crates/nlink-nft", version = "0.1.0" }
 nlink-tc = { path = "crates/nlink-tc", version = "0.1.0" }
 qos-pool = { path = "crates/qos-pool", version = "0.1.0" }
 wildcard-dns = { path = "crates/wildcard-dns", version = "0.1.0" }

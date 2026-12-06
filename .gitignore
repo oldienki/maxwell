@@ -1,0 +1,17 @@
+target/
+
+/project/DONE_*
+__pycache__
+*.pyc
+/artifacts
+
+# JetBrains IDEA
+.idea/
+.idea_modules/
+!*.iml
+!.idea/*.iml
+!.idea/modules.xml
+
+/skills
+/Cargo.lock
+/projects

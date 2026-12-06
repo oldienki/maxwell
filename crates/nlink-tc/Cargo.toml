@@ -1,0 +1,19 @@
+[package]
+name = "nlink-tc"
+description = "Minimalist async rtnetlink Traffic Control (HTB + fq_codel + link/tc monitor) for Linux"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+
+[dependencies]
+libc = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
