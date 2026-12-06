@@ -1,0 +1,18 @@
+[package]
+name = "qos-pool"
+description = "Async Linux HTB class pool manager with RAII tokens, deferred GC, and self-healing netlink reconciliation"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nlink-tc = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

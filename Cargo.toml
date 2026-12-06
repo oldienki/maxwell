@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/wildcard-dns",
+    "crates/nlink-tc",
+    "crates/qos-pool",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Oldie Enki <the@oldienki.xyz>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/oldienki/maxwell"
+rust-version = "1.85"
+
+[workspace.dependencies]
+nlink-tc = { path = "crates/nlink-tc", version = "0.1.0" }
+qos-pool = { path = "crates/qos-pool", version = "0.1.0" }
+wildcard-dns = { path = "crates/wildcard-dns", version = "0.1.0" }
+core = { path = "crates/core", version = "0.1.0" }
+libc = "0.2"
+thiserror = "2.0"
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time", "macros"] }
+tracing = "0.1"
+
+[workspace.dev-dependencies]
+tokio = { version = "1", features = ["full"] }
