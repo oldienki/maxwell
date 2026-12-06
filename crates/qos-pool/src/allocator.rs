@@ -37,6 +37,7 @@ pub(crate) struct SlotEntry<K> {
     pub(crate) key: BucketKey<K>,
     pub(crate) refcount: u32,
     pub(crate) idle_since: Option<Instant>,
+    pub(crate) provisioned: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +45,7 @@ pub(crate) enum AllocOutcome<K> {
     ReusedExisting {
         class_id: ClassId,
         was_idle: bool,
+        needs_provision: bool,
     },
     NewlyAllocated {
         class_id: ClassId,
@@ -114,9 +116,14 @@ where
                 .as_mut()
                 .expect("bucket map entry must correspond to occupied slot");
             let was_idle = slot.refcount == 0;
+            let needs_provision = !slot.provisioned;
             slot.refcount = slot.refcount.saturating_add(1);
             slot.idle_since = None;
-            return Ok(AllocOutcome::ReusedExisting { class_id, was_idle });
+            return Ok(AllocOutcome::ReusedExisting {
+                class_id,
+                was_idle,
+                needs_provision,
+            });
         }
 
         if let Some(class_id) = self.free_list.pop_front() {
@@ -128,6 +135,7 @@ where
                 key: key.clone(),
                 refcount: 1,
                 idle_since: None,
+                provisioned: false,
             });
             self.buckets.insert(key.clone(), class_id);
             return Ok(AllocOutcome::NewlyAllocated { class_id, key });
@@ -161,6 +169,7 @@ where
                 key: key.clone(),
                 refcount: 1,
                 idle_since: None,
+                provisioned: false,
             })
             .expect("evict_idx must point to occupied slot");
         self.buckets.remove(&evicted.key);
@@ -171,6 +180,15 @@ where
             evicted_key: evicted.key,
             key,
         })
+    }
+
+    pub(crate) fn mark_provisioned(&mut self, id: ClassId, expected_key: &BucketKey<K>) {
+        if let Some(idx) = self.slot_index(id)
+            && let Some(Some(entry)) = self.slots.get_mut(idx)
+            && &entry.key == expected_key
+        {
+            entry.provisioned = true;
+        }
     }
 
     pub(crate) fn release_ref(&mut self, id: ClassId) -> Option<bool> {
@@ -316,7 +334,8 @@ mod tests {
             reused,
             AllocOutcome::ReusedExisting {
                 class_id,
-                was_idle: false
+                was_idle: false,
+                ..
             } if class_id == id1
         ));
 
@@ -339,7 +358,8 @@ mod tests {
             cache_hit,
             AllocOutcome::ReusedExisting {
                 class_id,
-                was_idle: true
+                was_idle: true,
+                ..
             } if class_id == id1
         ));
         assert_eq!(alloc.counts(), (2, 0));
