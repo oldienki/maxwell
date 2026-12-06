@@ -44,7 +44,6 @@ pub(crate) struct SlotEntry<K> {
 pub(crate) enum AllocOutcome<K> {
     ReusedExisting {
         class_id: ClassId,
-        was_idle: bool,
         needs_provision: bool,
     },
     NewlyAllocated {
@@ -115,13 +114,11 @@ where
             let slot = self.slots[idx]
                 .as_mut()
                 .expect("bucket map entry must correspond to occupied slot");
-            let was_idle = slot.refcount == 0;
             let needs_provision = !slot.provisioned;
             slot.refcount = slot.refcount.saturating_add(1);
             slot.idle_since = None;
             return Ok(AllocOutcome::ReusedExisting {
                 class_id,
-                was_idle,
                 needs_provision,
             });
         }
@@ -332,11 +329,7 @@ mod tests {
         let reused = alloc.allocate_or_reuse(shared_key.clone()).unwrap();
         assert!(matches!(
             reused,
-            AllocOutcome::ReusedExisting {
-                class_id,
-                was_idle: false,
-                ..
-            } if class_id == id1
+            AllocOutcome::ReusedExisting { class_id, .. } if class_id == id1
         ));
 
         let second = alloc.allocate_or_reuse(client_key).unwrap();
@@ -356,11 +349,7 @@ mod tests {
         let cache_hit = alloc.allocate_or_reuse(shared_key).unwrap();
         assert!(matches!(
             cache_hit,
-            AllocOutcome::ReusedExisting {
-                class_id,
-                was_idle: true,
-                ..
-            } if class_id == id1
+            AllocOutcome::ReusedExisting { class_id, .. } if class_id == id1
         ));
         assert_eq!(alloc.counts(), (2, 0));
 

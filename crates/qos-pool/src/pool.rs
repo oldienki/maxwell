@@ -3,7 +3,7 @@ use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nlink_tc::{HtbClassSpec, TcError, TcSocket};
+use nlink_tc::{HtbClassSpec, TcError, TcMonitor, TcSocket};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -11,6 +11,7 @@ use crate::allocator::{AllocOutcome, BucketKey, ClassAllocator, WanScope};
 use crate::error::PoolError;
 use crate::iface::{IfaceTarget, InterfaceTable};
 use crate::types::{ClassId, ClientKey, PoolConfig, PoolMetrics, Qos, WanId};
+use crate::worker;
 
 pub(crate) struct PoolState<K> {
     pub(crate) alloc: ClassAllocator<K>,
@@ -46,9 +47,7 @@ pub(crate) struct QosPoolInner<K> {
     pub(crate) state: Mutex<PoolState<K>>,
     pub(crate) metrics: MetricsCounters,
     pub(crate) shutdown: AtomicBool,
-    #[allow(dead_code)] // Consumed in Task 6 (`worker.rs` and `QosPool::start`/`shutdown`).
     pub(crate) shutdown_tx: Notify,
-    #[allow(dead_code)] // Consumed in Task 6 (`worker.rs` and `QosPool::start`/`shutdown`).
     pub(crate) worker: tokio::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -56,7 +55,6 @@ impl<K> QosPoolInner<K>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
 {
-    #[allow(dead_code)] // Called by QosPool::start in Task 6.
     pub(crate) fn new(cfg: PoolConfig, socket: TcSocket) -> Self {
         let alloc = ClassAllocator::new(cfg.min_class, cfg.max_class);
         let ifaces = InterfaceTable::new(cfg.lan_iface.clone(), cfg.default_wans.clone());
@@ -202,7 +200,7 @@ where
         Ok(repairs)
     }
 
-    fn mark_iface_down(&self, ifindex: u32) {
+    pub(crate) fn mark_iface_down(&self, ifindex: u32) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.ifaces.mark_down_by_ifindex(ifindex);
     }
@@ -230,6 +228,27 @@ impl<K> QosPool<K>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
 {
+    /// Validates configuration, initializes root HTB qdiscs on available interfaces, and spawns the background worker.
+    pub async fn start(cfg: PoolConfig) -> Result<Self, PoolError> {
+        cfg.validate()?;
+        let socket = TcSocket::connect()?;
+        let monitor = TcMonitor::connect()?;
+        let inner = Arc::new(QosPoolInner::new(cfg, socket));
+
+        let names = {
+            let guard = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.ifaces.tracked_names()
+        };
+        let up_ifindexes = inner.probe_and_update_ifaces(&names).await?;
+        for ifindex in up_ifindexes {
+            inner.reconcile_interface(ifindex).await?;
+        }
+
+        let handle = worker::spawn_worker(Arc::clone(&inner), monitor);
+        *inner.worker.lock().await = Some(handle);
+        Ok(Self { inner })
+    }
+
     /// Allocates or reuses an HTB class for the specified limits, WAN scope, and client key.
     pub async fn allocate(
         &self,
@@ -479,6 +498,16 @@ where
             guard.alloc.counts()
         };
         self.inner.metrics.snapshot(active, idle)
+    }
+
+    /// Stops and joins the background worker while leaving kernel HTB qdiscs and classes intact.
+    pub async fn shutdown(&self) {
+        self.inner.shutdown.store(true, Ordering::Release);
+        self.inner.shutdown_tx.notify_one();
+        let handle = self.inner.worker.lock().await.take();
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
     }
 }
 
