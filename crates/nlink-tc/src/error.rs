@@ -19,8 +19,11 @@ pub enum TcError {
     #[error("malformed netlink message: {0}")]
     Malformed(&'static str),
 
-    #[error("invalid class_id {0} (must be in 1..=65534)")]
+    #[error("invalid class_id {0} (must be in 1..=65535)")]
     InvalidClassId(u16),
+
+    #[error("invalid parent_class_id {0} (must be in 1..=65534 and distinct from class_id)")]
+    InvalidParentClassId(u16),
 
     #[error("invalid rate_kbps or ceil_kbps (must be > 0)")]
     InvalidRate,

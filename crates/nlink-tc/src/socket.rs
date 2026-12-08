@@ -23,6 +23,12 @@ pub struct LinkInfo {
     pub mtu: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtbObservedClass {
+    pub class_id: u16,
+    pub parent_class_id: Option<u16>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TcEvent {
     LinkUpdated(LinkInfo),
@@ -351,29 +357,31 @@ impl TcSocket {
         }
     }
 
-    /// Creates or updates class `1:<class_id>` and attaches a leaf `fq_codel` qdisc in one batch.
-    pub async fn upsert_htb_class(&self, ifindex: u32, spec: HtbClassSpec) -> Result<(), TcError> {
-        let computed = compute_htb_class(&spec)?;
+    fn append_htb_class_msg(
+        b: &mut NlMsgBuilder,
+        seq: u32,
+        ifindex: u32,
+        spec: &HtbClassSpec,
+        computed: &crate::htb::ComputedHtbClass,
+    ) {
         let class_handle = TC_H_MAJOR_1 | (spec.class_id as u32);
+        let parent_handle = spec
+            .parent_class_id
+            .map_or(TC_H_MAJOR_1, |pid| TC_H_MAJOR_1 | u32::from(pid));
 
-        let seq1 = self.next_seq();
-        let seq2 = self.next_seq();
-        let mut b = NlMsgBuilder::with_capacity(2560);
-
-        // 1. RTM_NEWTCLASS (1:<class_id> under parent 1:)
-        let msg1 = b.begin_msg(
+        let msg = b.begin_msg(
             libc::RTM_NEWTCLASS,
             (libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_CREATE | libc::NLM_F_REPLACE)
                 as u16,
-            seq1,
+            seq,
             0,
         );
-        let mut tcm1: TcMsg = unsafe { zeroed() };
-        tcm1.tcm_family = libc::AF_UNSPEC as u8;
-        tcm1.tcm_ifindex = ifindex as i32;
-        tcm1.tcm_parent = TC_H_MAJOR_1;
-        tcm1.tcm_handle = class_handle;
-        b.put_pod(&tcm1);
+        let mut tcm: TcMsg = unsafe { zeroed() };
+        tcm.tcm_family = libc::AF_UNSPEC as u8;
+        tcm.tcm_ifindex = ifindex as i32;
+        tcm.tcm_parent = parent_handle;
+        tcm.tcm_handle = class_handle;
+        b.put_pod(&tcm);
 
         b.put_attr_strz(TCA_KIND, "htb");
         let opts = b.begin_nested(TCA_OPTIONS);
@@ -387,7 +395,36 @@ impl TcSocket {
             b.put_attr_pod(TCA_HTB_CEIL64, &c64);
         }
         b.end_nested(opts);
-        b.end_msg(msg1);
+        b.end_msg(msg);
+    }
+
+    /// Creates or updates an inner HTB parent class `1:<class_id>` without attaching `fq_codel`.
+    pub async fn upsert_htb_parent_class(
+        &self,
+        ifindex: u32,
+        spec: HtbClassSpec,
+    ) -> Result<(), TcError> {
+        if spec.class_id == 0xFFFF {
+            return Err(TcError::InvalidClassId(spec.class_id));
+        }
+        let computed = compute_htb_class(&spec)?;
+        let seq = self.next_seq();
+        let mut b = NlMsgBuilder::with_capacity(2304);
+        Self::append_htb_class_msg(&mut b, seq, ifindex, &spec, &computed);
+        self.execute_ack_batch(&b.into_vec(), 1).await
+    }
+
+    /// Creates or updates class `1:<class_id>` and attaches a leaf `fq_codel` qdisc in one batch.
+    pub async fn upsert_htb_class(&self, ifindex: u32, spec: HtbClassSpec) -> Result<(), TcError> {
+        let computed = compute_htb_class(&spec)?;
+        let class_handle = TC_H_MAJOR_1 | (spec.class_id as u32);
+
+        let seq1 = self.next_seq();
+        let seq2 = self.next_seq();
+        let mut b = NlMsgBuilder::with_capacity(2560);
+
+        // 1. RTM_NEWTCLASS (1:<class_id> under parent 1: or 1:<parent_class_id>)
+        Self::append_htb_class_msg(&mut b, seq1, ifindex, &spec, &computed);
 
         // 2. RTM_NEWQDISC (leaf fq_codel under parent 1:<class_id>)
         let msg2 = b.begin_msg(
@@ -409,7 +446,7 @@ impl TcSocket {
         self.execute_ack_batch(&b.into_vec(), 2).await
     }
 
-    /// Deletes class `1:<class_id>` (along with its child `fq_codel`).
+    /// Deletes class `1:<class_id>` (along with its child `fq_codel`), regardless of its parent.
     pub async fn delete_htb_class(&self, ifindex: u32, class_id: u16) -> Result<(), TcError> {
         let seq = self.next_seq();
         let mut b = NlMsgBuilder::with_capacity(96);
@@ -423,7 +460,7 @@ impl TcSocket {
         let mut tcm: TcMsg = unsafe { zeroed() };
         tcm.tcm_family = libc::AF_UNSPEC as u8;
         tcm.tcm_ifindex = ifindex as i32;
-        tcm.tcm_parent = TC_H_MAJOR_1;
+        tcm.tcm_parent = 0;
         tcm.tcm_handle = TC_H_MAJOR_1 | (class_id as u32);
         b.put_pod(&tcm);
         b.end_msg(msg);
@@ -452,7 +489,7 @@ impl TcSocket {
             let mut tcm: TcMsg = unsafe { zeroed() };
             tcm.tcm_family = libc::AF_UNSPEC as u8;
             tcm.tcm_ifindex = ifindex as i32;
-            tcm.tcm_parent = TC_H_MAJOR_1;
+            tcm.tcm_parent = 0;
             tcm.tcm_handle = TC_H_MAJOR_1 | (cid as u32);
             b.put_pod(&tcm);
             b.end_msg(msg);
@@ -460,8 +497,21 @@ impl TcSocket {
         self.execute_ack_batch(&b.into_vec(), class_ids.len()).await
     }
 
-    /// Returns all minor `class_id` values under `1:` on the given interface (`RTM_GETTCLASS`).
+    /// Returns all minor `class_id` values directly under `1:` (`1..=0xFFFE`) on the interface.
     pub async fn dump_htb_classes(&self, ifindex: u32) -> Result<Vec<u16>, TcError> {
+        let observed = self.dump_htb_classes_with_parent(ifindex).await?;
+        Ok(observed
+            .into_iter()
+            .filter(|c| c.parent_class_id.is_none() && (1..=0xFFFE).contains(&c.class_id))
+            .map(|c| c.class_id)
+            .collect())
+    }
+
+    /// Returns all HTB classes under `1:` together with their optional parent minor ID (`RTM_GETTCLASS`).
+    pub async fn dump_htb_classes_with_parent(
+        &self,
+        ifindex: u32,
+    ) -> Result<Vec<HtbObservedClass>, TcError> {
         let _guard = self.io_lock.lock().await;
         let seq = self.next_seq();
 
@@ -499,12 +549,25 @@ impl TcSocket {
                     x if x == libc::RTM_NEWTCLASS as i32 => {
                         let tcm = unsafe { read_pod::<TcMsg>(payload)? };
                         if tcm.tcm_ifindex as u32 == ifindex
-                            && (tcm.tcm_parent == TC_H_MAJOR_1 || tcm.tcm_parent == TC_H_ROOT)
                             && (tcm.tcm_handle & 0xFFFF_0000) == TC_H_MAJOR_1
                         {
-                            let minor = (tcm.tcm_handle & 0xFFFF) as u16;
-                            if (1..=0xFFFE).contains(&minor) {
-                                classes.push(minor);
+                            let parent_class_id =
+                                if tcm.tcm_parent == TC_H_MAJOR_1 || tcm.tcm_parent == TC_H_ROOT {
+                                    Some(None)
+                                } else if (tcm.tcm_parent & 0xFFFF_0000) == TC_H_MAJOR_1 {
+                                    let p = (tcm.tcm_parent & 0xFFFF) as u16;
+                                    (p != 0).then_some(Some(p))
+                                } else {
+                                    None
+                                };
+                            if let Some(parent_class_id) = parent_class_id {
+                                let minor = (tcm.tcm_handle & 0xFFFF) as u16;
+                                if minor >= 1 {
+                                    classes.push(HtbObservedClass {
+                                        class_id: minor,
+                                        parent_class_id,
+                                    });
+                                }
                             }
                         }
                     }

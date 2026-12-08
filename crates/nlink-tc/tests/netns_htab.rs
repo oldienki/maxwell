@@ -1,4 +1,4 @@
-use nlink_tc::{HtbClassSpec, TcEvent, TcMonitor, TcSocket};
+use nlink_tc::{HtbClassSpec, HtbObservedClass, TcEvent, TcMonitor, TcSocket};
 use std::process::Command;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -68,6 +68,8 @@ async fn htb_lifecycle_root_classes_and_dump() {
             class_id: 10,
             rate_kbps: 5_000,
             ceil_kbps: 10_000,
+            parent_class_id: None,
+            burst_kb: None,
             mtu: updated_link.mtu,
         },
     )
@@ -80,6 +82,8 @@ async fn htb_lifecycle_root_classes_and_dump() {
             class_id: 42,
             rate_kbps: 40_000_000, // 40 Gbps -> enables TCA_HTB_RATE64 / CEIL64
             ceil_kbps: 40_000_000,
+            parent_class_id: None,
+            burst_kb: None,
             mtu: updated_link.mtu,
         },
     )
@@ -92,6 +96,8 @@ async fn htb_lifecycle_root_classes_and_dump() {
             class_id: 20_000,
             rate_kbps: 25_000,
             ceil_kbps: 25_000,
+            parent_class_id: None,
+            burst_kb: None,
             mtu: updated_link.mtu,
         },
     )
@@ -110,6 +116,8 @@ async fn htb_lifecycle_root_classes_and_dump() {
             class_id: 10,
             rate_kbps: 15_000,
             ceil_kbps: 20_000,
+            parent_class_id: None,
+            burst_kb: None,
             mtu: updated_link.mtu,
         },
     )
@@ -187,4 +195,98 @@ async fn monitor_detects_link_flap_and_qdisc_reset() {
         }
     }
     assert!(saw_up, "TcMonitor must report LinkUpdated(is_up=true)");
+}
+
+#[tokio::test]
+async fn htb_parent_cap_child_leaves_and_ordered_deletion() {
+    let iface = "dummy-hier0";
+    let _dummy = DummyIface::create(iface);
+
+    let sock = TcSocket::connect().expect("TcSocket::connect");
+    let link = sock.get_link_by_name(iface).await.unwrap().unwrap();
+    sock.ensure_htb_root(link.ifindex, 0xFFFF).await.unwrap();
+
+    // 1. Create inner parent cap 1:ff00 without fq_codel
+    sock.upsert_htb_parent_class(
+        link.ifindex,
+        HtbClassSpec {
+            class_id: 0xFF00,
+            parent_class_id: None,
+            rate_kbps: 50_000,
+            ceil_kbps: 50_000,
+            burst_kb: Some(64),
+            mtu: link.mtu,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 2. Attach policy leaf 1:10 and default leaf 1:ffff under parent 1:ff00
+    sock.upsert_htb_class(
+        link.ifindex,
+        HtbClassSpec {
+            class_id: 10,
+            parent_class_id: Some(0xFF00),
+            rate_kbps: 5_000,
+            ceil_kbps: 10_000,
+            burst_kb: Some(32),
+            mtu: link.mtu,
+        },
+    )
+    .await
+    .unwrap();
+    sock.upsert_htb_class(
+        link.ifindex,
+        HtbClassSpec {
+            class_id: 0xFFFF,
+            parent_class_id: Some(0xFF00),
+            rate_kbps: 50_000,
+            ceil_kbps: 50_000,
+            burst_kb: None,
+            mtu: link.mtu,
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut observed = sock
+        .dump_htb_classes_with_parent(link.ifindex)
+        .await
+        .unwrap();
+    observed.sort_by_key(|c| c.class_id);
+    assert_eq!(
+        observed,
+        vec![
+            HtbObservedClass {
+                class_id: 10,
+                parent_class_id: Some(0xFF00),
+            },
+            HtbObservedClass {
+                class_id: 0xFF00,
+                parent_class_id: None,
+            },
+            HtbObservedClass {
+                class_id: 0xFFFF,
+                parent_class_id: Some(0xFF00),
+            },
+        ]
+    );
+
+    // Negative check: deleting parent while children exist must return EBUSY error
+    assert!(sock.delete_htb_class(link.ifindex, 0xFF00).await.is_err());
+
+    // Batch deleting child leaves first and parent second succeeds
+    sock.delete_htb_classes_batch(link.ifindex, &[10, 0xFFFF])
+        .await
+        .unwrap();
+    sock.delete_htb_classes_batch(link.ifindex, &[0xFF00])
+        .await
+        .unwrap();
+
+    assert!(
+        sock.dump_htb_classes_with_parent(link.ifindex)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

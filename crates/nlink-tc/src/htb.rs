@@ -64,12 +64,16 @@ pub struct TcHtbOpt {
 /// Parameters for creating or updating HTB class `1:<class_id>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HtbClassSpec {
-    /// Minor class ID (`1..=65534`).
+    /// Minor class ID (`1..=65535`).
     pub class_id: u16,
+    /// Optional parent class minor ID under `1:`; `None` attaches directly under root `1:`.
+    pub parent_class_id: Option<u16>,
     /// Guaranteed rate in kbps (1000 bit/s).
     pub rate_kbps: u32,
     /// Maximum rate (ceil) in kbps (typically `>= rate_kbps`).
     pub ceil_kbps: u32,
+    /// Optional explicit burst/cburst size in kilobytes (`1024`-byte units).
+    pub burst_kb: Option<u32>,
     /// Interface MTU (typically 1500).
     pub mtu: u32,
 }
@@ -117,8 +121,13 @@ pub fn build_rtab(rate_bytes_per_sec: u64, spec: &TcRatespec) -> [u32; 256] {
 }
 
 pub(crate) fn compute_htb_class(spec: &HtbClassSpec) -> Result<ComputedHtbClass, TcError> {
-    if !(1..=0xFFFE).contains(&spec.class_id) {
+    if spec.class_id == 0 {
         return Err(TcError::InvalidClassId(spec.class_id));
+    }
+    if let Some(pid) = spec.parent_class_id
+        && (pid == 0 || pid == 0xFFFF || pid == spec.class_id)
+    {
+        return Err(TcError::InvalidParentClassId(pid));
     }
     if spec.rate_kbps == 0 || spec.ceil_kbps == 0 {
         return Err(TcError::InvalidRate);
@@ -147,8 +156,16 @@ pub(crate) fn compute_htb_class(spec: &HtbClassSpec) -> Result<ComputedHtbClass,
     };
 
     let min_burst = max_pkt as u64;
-    let burst_bytes = (rate_bps / DEFAULT_HZ).max(min_burst);
-    let cburst_bytes = (ceil_bps / DEFAULT_HZ).max(min_burst);
+    let (burst_bytes, cburst_bytes) = match spec.burst_kb {
+        Some(kb) if kb > 0 => {
+            let explicit = (u64::from(kb) * 1024).max(min_burst);
+            (explicit, explicit)
+        }
+        _ => (
+            (rate_bps / DEFAULT_HZ).max(min_burst),
+            (ceil_bps / DEFAULT_HZ).max(min_burst),
+        ),
+    };
 
     let buffer = calc_xmittime(rate_bps, burst_bytes);
     let cbuffer = calc_xmittime(ceil_bps, cburst_bytes);
@@ -195,8 +212,10 @@ mod tests {
 
         let spec = HtbClassSpec {
             class_id: 1,
+            parent_class_id: None,
             rate_kbps: 10_000,
             ceil_kbps: 20_000,
+            burst_kb: None,
             mtu: 1500,
         };
         let computed = compute_htb_class(&spec).unwrap();
@@ -207,27 +226,78 @@ mod tests {
     }
 
     #[test]
-    fn class_id_16bit_bounds() {
-        for valid_id in [1u16, 20_000, 0xFFFE] {
+    fn class_id_16bit_bounds_and_default_leaf() {
+        for valid_id in [1u16, 20_000, 0xFFFE, 0xFFFF] {
             let spec = HtbClassSpec {
                 class_id: valid_id,
+                parent_class_id: (valid_id == 0xFFFF).then_some(0xFF00),
                 rate_kbps: 10_000,
                 ceil_kbps: 10_000,
+                burst_kb: None,
                 mtu: 1500,
             };
             assert!(compute_htb_class(&spec).is_ok());
         }
 
-        for invalid_id in [0u16, 0xFFFF] {
+        let spec_zero = HtbClassSpec {
+            class_id: 0,
+            parent_class_id: None,
+            rate_kbps: 10_000,
+            ceil_kbps: 10_000,
+            burst_kb: None,
+            mtu: 1500,
+        };
+        assert!(matches!(
+            compute_htb_class(&spec_zero),
+            Err(TcError::InvalidClassId(0))
+        ));
+    }
+
+    #[test]
+    fn happy_and_edge_burst_kb_and_parent_validation() {
+        let rate_bps = 10_000u64 * 1000 / 8;
+        let explicit = compute_htb_class(&HtbClassSpec {
+            class_id: 5,
+            parent_class_id: Some(0xFF00),
+            rate_kbps: 10_000,
+            ceil_kbps: 20_000,
+            burst_kb: Some(64),
+            mtu: 1500,
+        })
+        .unwrap();
+        assert_eq!(explicit.opt.buffer, calc_xmittime(rate_bps, 64 * 1024));
+        assert_eq!(
+            explicit.opt.cbuffer,
+            calc_xmittime(20_000u64 * 1000 / 8, 64 * 1024)
+        );
+
+        // Edge case: 1 KB clamps to min_burst = mtu + 14 (1514 bytes)
+        let clamped = compute_htb_class(&HtbClassSpec {
+            class_id: 5,
+            parent_class_id: Some(0xFF00),
+            rate_kbps: 10_000,
+            ceil_kbps: 10_000,
+            burst_kb: Some(1),
+            mtu: 1500,
+        })
+        .unwrap();
+        assert_eq!(clamped.opt.buffer, calc_xmittime(rate_bps, 1514));
+    }
+
+    #[test]
+    fn negative_invalid_parent_class_ids_rejected() {
+        for invalid_parent in [0u16, 0xFFFFu16, 42u16] {
             let spec = HtbClassSpec {
-                class_id: invalid_id,
+                class_id: 42,
+                parent_class_id: Some(invalid_parent),
                 rate_kbps: 10_000,
                 ceil_kbps: 10_000,
+                burst_kb: None,
                 mtu: 1500,
             };
             assert!(matches!(
                 compute_htb_class(&spec),
-                Err(TcError::InvalidClassId(id)) if id == invalid_id
+                Err(TcError::InvalidParentClassId(p)) if p == invalid_parent
             ));
         }
     }
