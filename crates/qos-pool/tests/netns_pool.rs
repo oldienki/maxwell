@@ -345,8 +345,10 @@ async fn default_wans_failover_preserves_static_and_explicit_classes() {
             idx,
             HtbClassSpec {
                 class_id: cid,
+                parent_class_id: None,
                 rate_kbps: 1_000,
                 ceil_kbps: 1_000,
+                burst_kb: None,
                 mtu: 1500,
             },
         )

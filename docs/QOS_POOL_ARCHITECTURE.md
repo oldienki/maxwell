@@ -1,58 +1,56 @@
-# Architectural Design of the `qos-pool` Crate
+# Architecture of the `qos-pool` Crate
 
 ## 1. Purpose and Architectural Boundaries
 
-`qos-pool` is a standalone asynchronous traffic-control (`tc` HTB) class pool manager for Linux and OpenWrt.
+`qos-pool` (`crates/qos-pool`) is an asynchronous Linux traffic-control (`tc` HTB) class pool manager built for Linux and OpenWrt routers.
 
-The crate maps abstract bandwidth constraints (`Qos`) to concrete 14-bit kernel class identifiers (`class_id` in the range `1..=16383`, corresponding to `skb->priority = 1:<class_id>` and the upper bits of `ct mark`).
+The crate maps abstract bandwidth limits (`Qos`) to concrete 16-bit HTB minor class identifiers (`ClassId` in `1..=65534` / `0x0001..=0xFFFE`, formatted as `skb->priority = 1:<class_id>`), bounded to a caller-configured `min_class..=max_class` range (defaulting to the 14-bit range `1..=16383` / `0x0001..=0x3FFF` to fit `ct mark` bit budgets).
 
 ### Separation of Responsibilities
 
 * **What `qos-pool` does:**
-
-  * Manages a pool of `ClassId` identifiers (`1..=16383`).
-
-  * Deduplicates identical shaping requirements (either a shared token bucket across all hosts or an isolated token bucket per client).
-
-  * Provides RAII handles (`QosToken`) with reference counting at the active network flow level (`PerFlow`).
-
-  * Performs deferred garbage collection (GC) of unused HTB classes to prevent `rtnl_lock` thrashing.
-
-  * Monitors the lifecycle of network interfaces (`up`/`down`/creation/deletion) and root `qdisc` integrity, automatically restoring kernel configuration after failures or network script reloads (`netifd`, `fw4`).
+  * Manages a bounded pool of `ClassId` identifiers within `min_class..=max_class` (`1..=65534`).
+  * Deduplicates identical shaping requirements across shared (`client: None`) or per-client (`client: Some(K)`) buckets and canonicalized WAN scopes (`Default` vs `Explicit`).
+  * Provides RAII `QosToken` handles (and lower-level `allocate_ref` identifiers) with synchronous, zero-syscall reference counting on `Drop`.
+  * Performs deferred garbage collection (GC) of idle HTB classes after `idle_grace` to avoid `rtnl_lock` thrashing under bursty connection churn, plus emergency oldest-idle eviction when the pool is full.
+  * Tracks LAN, default WAN, and explicit WAN interfaces (`ifindex`, `is_up`, `mtu`, `root_installed`), automatically provisioning or reconciling root `htb 1:` qdiscs and classes across link flaps, `ifindex` recreations, `mwan3`-style `set_default_wans` failovers, external `tc qdisc del` resets, and Netlink monitor buffer overruns.
+  * Preserves external/static HTB classes outside `min_class..=max_class` during orphan cleanup.
 
 * **What `qos-pool` does NOT do:**
-
   * Has no knowledge of DPI rules, domain names, applications, or filtering policies.
-
   * Does not interact directly with `NFQUEUE`, `nftables`, or `ctnetlink`.
+  * Does not serialize low-level Netlink packets or compute `rtab`/`ctab` HTB timing tables — this is delegated to **`nlink-tc`**.
 
-  * Does not handle low-level Netlink packet serialization or `rtab`/`ctab` timing table calculations — this responsibility is fully delegated to the dependent **`nlink-tc`** crate.
+## 2. Dependencies and Crate Layout
 
-## 2. Dependencies
+### Dependencies (`crates/qos-pool/Cargo.toml`)
 
-The crate relies on a minimal set of dependencies:
+* **`nlink-tc`** (workspace crate) — provides `TcSocket` (serialized `NETLINK_ROUTE` requests for `get_link_by_name`, `has_htb_root`, `ensure_htb_root`, `upsert_htb_class`, `dump_htb_classes`, and `delete_htb_classes_batch`) and `TcMonitor` (multicast event stream for `RTMGRP_LINK | RTMGRP_TC`). `LinkInfo` includes `IFLA_MTU` (defaulting to `1500`), and HTB `class_id` validation spans `1..=0xFFFE`.
+* **`tokio`** — async runtime primitives (`tokio::sync::Notify`, `tokio::sync::Mutex` for the worker `JoinHandle`, `tokio::time::interval` with `MissedTickBehavior::Delay`, and `tokio::select!`).
+* **`thiserror`** — strongly typed `PoolError` definitions.
+* **`tracing`** — structured warning diagnostics for `TcError::Overrun` (`ENOBUFS`), GC batch failures, and background reconciliation errors.
 
-* **`nlink-tc`** (internal dependency) — provides an asynchronous command socket (`TcSocket`) for idempotently configuring root `htb 1: default ffff` qdiscs and creating/deleting HTB classes with `fq_codel` leaf qdiscs, as well as a multicast monitor (`TcMonitor`) subscribed to `RTMGRP_LINK | RTMGRP_TC`.
+### Module Structure (`crates/qos-pool/src/`)
 
-* **`tokio`** — asynchronous runtime, synchronization primitives (`Mutex`, `Notify`), timers (`interval`), and background task management (`CancellationToken` or an internal `JoinHandle`).
-
-* **`thiserror`** — strongly typed pool error definitions.
+| Module | Responsibility |
+| :--- | :--- |
+| `lib.rs` | Declares internal modules and re-exports the public API (`PoolError`, `QosPool`, `QosToken`, `ClassId`, `ClientKey`, `PoolConfig`, `PoolMetrics`, `Qos`, `WanId`). |
+| `types.rs` | Defines `Qos`, `WanId`, `ClientKey`, `ClassId`, `PoolConfig`, and `PoolMetrics`, plus rate and config validation. |
+| `error.rs` | Defines `PoolError`. |
+| `allocator.rs` | Implements `WanScope`, `BucketKey`, `SlotEntry`, and `ClassAllocator` (bounded FIFO free-list, deduplication map, GC expiration, rollback, and oldest-idle eviction). |
+| `iface.rs` | Implements `InterfaceTable` and `TrackedIface` for LAN/WAN state tracking, target resolution, and `set_default_wans` diffing. |
+| `pool.rs` | Implements `QosPool`, `QosPoolInner`, `QosToken`, `allocate` / `allocate_ref`, `set_default_wans`, `metrics`, `shutdown`, and scoped `reconcile_interface`. |
+| `worker.rs` | Runs the background Tokio task (`TcMonitor` events, `gc_interval` sweeps, `reconcile_interval` sweeps, and `Overrun` recovery). |
 
 ## 3. Data Model and Public API
 
-### 3.1. Core Types
+### 3.1. Core Types (`types.rs` and `error.rs`)
 
 ```rust
-use std::hash::Hash;
-use std::net::IpAddr;
-use std::num::NonZeroU16;
-use std::sync::Arc;
-use std::time::Duration;
-
 /// Bandwidth limits for a flow or group of flows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Qos {
-    /// Inbound traffic limit (egress on the LAN interface, e.g., `br-lan`), in kbps.
+    /// Inbound traffic limit (egress on `lan_iface`), in kbps.
     /// `None` means unlimited (traffic falls back to `default 1:ffff`).
     pub download_kbps: Option<u32>,
     /// Outbound traffic limit (egress on WAN interfaces), in kbps.
@@ -66,65 +64,73 @@ impl Qos {
         upload_kbps: None,
     };
 
-    pub const fn is_unlimited(&self) -> bool {
-        self.download_kbps.is_none() && self.upload_kbps.is_none()
-    }
+    pub const fn is_unlimited(&self) -> bool;
+    /// Rejects `Some(0)` rates with `Err(PoolError::InvalidRate)`.
+    pub fn validate(&self) -> Result<(), PoolError>;
 }
 
-/// WAN interface identifier (interface name, e.g., `"eth0"`, `"pppoe-wan"`).
+/// WAN interface identifier (e.g., `"eth0"`, `"pppoe-wan"`).
+/// Implements `From<&str>`, `From<String>`, `AsRef<str>`, `Borrow<str>`, and `Display`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WanId(pub Arc<str>);
 
-impl From<&str> for WanId {
-    fn from(s: &str) -> Self {
-        Self(Arc::from(s))
-    }
-}
-
-/// Client key (defaults to the local LAN host IP address).
+/// Default client key type (local LAN host IP address).
 pub type ClientKey = IpAddr;
 
-/// Validated HTB minor ID in the range `1..=16383` (`0x0001..=0x3FFF`).
+/// Validated HTB minor ID in `1..=65534` (`0x0001..=0xFFFE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClassId(NonZeroU16);
 
 impl ClassId {
-    pub const MAX: u16 = 0x3FFF;
+    pub const MAX: u16 = 0xFFFE;
     pub const DEFAULT_MINOR: u16 = 0xFFFF;
 
-    pub fn new(raw: u16) -> Option<Self> {
-        (1..=Self::MAX)
-            .contains(&raw)
-            .then(|| NonZeroU16::new(raw))
-            .flatten()
-            .map(Self)
-    }
-
-    pub const fn get(self) -> u16 {
-        self.0.get()
-    }
-
+    pub fn new(raw: u16) -> Option<Self>;
+    pub const fn get(self) -> u16;
     /// Value formatted for `skb->priority` (`1:<class_id>`).
-    pub const fn as_tc_handle(self) -> u32 {
-        0x0001_0000 | (self.0.get() as u32)
-    }
+    pub const fn as_tc_handle(self) -> u32;
+}
+
+#[derive(Debug, Error)]
+pub enum PoolError {
+    InvalidConfig(&'static str),
+    InvalidRate,
+    Exhausted,
+    Netlink(#[from] TcError),
+    Shutdown,
 }
 ```
 
-### 3.2. Pool Configuration and Management
+### 3.2. Configuration, Metrics, and `QosPool` (`types.rs` and `pool.rs`)
 
 ```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolConfig {
-    /// Name of the LAN interface for download shaping (e.g., `"br-lan"`).
+    /// LAN interface for download shaping (default: `"br-lan"`).
     pub lan_iface: String,
-    /// Default list of WAN interfaces (used when `wans == None` in `allocate`).
+    /// Default WAN interfaces used when `wans == None` in `allocate` (default: empty).
     pub default_wans: Vec<WanId>,
-    /// Background garbage collection interval (e.g., `2s`).
+    /// Inclusive lower bound of the managed `ClassId` range (`>= 1`, default: `1`).
+    pub min_class: u16,
+    /// Inclusive upper bound of the managed `ClassId` range (`<= ClassId::MAX`, default: `0x3FFF`).
+    pub max_class: u16,
+    /// Background garbage collection interval (default: `2s`).
     pub gc_interval: Duration,
-    /// Grace period to retain an empty (`refcount == 0`) class before removing it from the kernel (e.g., `20s`).
+    /// Grace period to retain an idle (`refcount == 0`) class before kernel removal (default: `20s`).
     pub idle_grace: Duration,
-    /// Failsafe state reconciliation interval with the kernel (e.g., `30s`).
+    /// Failsafe state reconciliation interval with the kernel (default: `30s`).
     pub reconcile_interval: Duration,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolMetrics {
+    pub active_classes: usize,
+    pub idle_classes: usize,
+    pub allocated_total: u64,
+    pub evictions: u64,
+    pub reconcile_runs: u64,
+    pub reconcile_repairs: u64,
+    pub overruns: u64,
 }
 
 pub struct QosPool<K = ClientKey> {
@@ -135,16 +141,11 @@ impl<K> QosPool<K>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
 {
-    /// Initializes the pool, connects to `nlink_tc::{TcSocket, TcMonitor}`,
-    /// configures root `htb 1:` on available interfaces, and spawns the background worker.
+    /// Validates `cfg`, opens `TcSocket` and `TcMonitor`, probes tracked interfaces,
+    /// reconciles any `UP` interfaces, and spawns the background worker.
     pub async fn start(cfg: PoolConfig) -> Result<Self, PoolError>;
 
-    /// Allocates or reuses an HTB class for the given parameters:
-    /// - `qos`: bandwidth limits;
-    /// - `wans`: `None` -> apply `upload_kbps` to all `default_wans`;
-    ///           `Some(list)` -> apply `upload_kbps` only to the specified interfaces;
-    /// - `client`: `None` -> shared bucket across all hosts (Global);
-    ///             `Some(key)` -> isolated bucket for a specific client (PerClient).
+    /// Allocates or reuses an HTB class and returns an RAII `QosToken`.
     pub async fn allocate(
         &self,
         qos: Qos,
@@ -152,19 +153,31 @@ where
         client: Option<K>,
     ) -> Result<QosToken<K>, PoolError>;
 
-    /// Dynamically updates the default WAN interface list (e.g., on `mwan3` failover).
-    /// Automatically provisions missing classes for all active `WanScope::Default` buckets.
+    /// Allocates or reuses an HTB class and returns `Some(ClassId)` (or `None` if unlimited)
+    /// without constructing a `QosToken`.
+    pub async fn allocate_ref(
+        &self,
+        qos: Qos,
+        wans: Option<&[WanId]>,
+        client: Option<K>,
+    ) -> Result<Option<ClassId>, PoolError>;
+
+    /// Updates `default_wans` (e.g., on `mwan3` failover), probes new WAN interfaces,
+    /// and reconciles affected `UP` interfaces.
     pub async fn set_default_wans(&self, wans: Vec<WanId>) -> Result<(), PoolError>;
 
-    /// Returns a snapshot of pool metrics (active classes, classes pending GC, reconciliation repairs).
+    /// Returns a point-in-time snapshot of pool usage and worker counters.
     pub fn metrics(&self) -> PoolMetrics;
 
-    /// Stops the background worker and gracefully shuts down the pool.
+    /// Signals the background worker to stop and awaits its `JoinHandle`,
+    /// leaving kernel HTB root qdiscs and classes intact. Idempotent.
     pub async fn shutdown(&self);
 }
 ```
 
-### 3.3. RAII `QosToken`
+> **Type inference note:** `QosPool<K = ClientKey>` defaults `K` to `IpAddr`. If a caller invokes `QosPool::start(cfg)` and only ever passes `client = None`, Rust requires a type annotation such as `let pool: QosPool = QosPool::start(cfg).await?;`.
+
+### 3.3. RAII `QosToken` (`pool.rs`)
 
 ```rust
 pub struct QosToken<K = ClientKey>
@@ -179,8 +192,7 @@ impl<K> QosToken<K>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
 {
-    /// Returns the `class_id` (`1..=16383`) to be written into the upper bits of `ct mark`,
-    /// or `0` if the flow is unlimited (`Qos::is_unlimited()`).
+    /// Returns the `ClassId` (`1..=65534`), or `0` when the flow is unlimited.
     pub fn class_id(&self) -> u16 {
         self.class_id.map_or(0, ClassId::get)
     }
@@ -200,142 +212,150 @@ where
 
 ## 4. Internal Architecture and Algorithms
 
-### 4.1. Deduplication Key (`BucketKey`)
+### 4.1. Concurrency and Lock Discipline (`QosPoolInner`)
 
-Internally, classes are indexed by a composite key `BucketKey<K>`:
+`QosPoolInner<K>` separates synchronous in-memory metadata from asynchronous Netlink I/O:
+
+* `state: std::sync::Mutex<PoolState<K>>` wraps `ClassAllocator<K>` and `InterfaceTable`. Every caller and worker task locks `PoolState` synchronously, computes its plan or state transition, and **drops the `MutexGuard` before any `.await`**. Poisoned locks are recovered via `.unwrap_or_else(|e| e.into_inner())`.
+* `metrics: MetricsCounters` uses lock-free `AtomicU64` (`Ordering::Relaxed`) for `allocated_total`, `evictions`, `reconcile_runs`, `reconcile_repairs`, and `overruns`, combined with `ClassAllocator::counts()` under `PoolState` in `metrics()`.
+* `socket: TcSocket` is shared across caller tasks and the background worker; `nlink-tc` serializes request/response sequences internally using `TcSocket`'s async `io_lock`.
+* `shutdown: AtomicBool` (`Release`/`Acquire`) and `shutdown_tx: tokio::sync::Notify` coordinate clean termination; `worker: tokio::sync::Mutex<Option<JoinHandle<()>>>` allows `shutdown(&self)` to join the worker task once and stay idempotent.
+
+### 4.2. Deduplication Key and Provisioning Coordination (`allocator.rs`, `pool.rs`)
+
+Classes are indexed in `ClassAllocator` by a composite `BucketKey<K>`:
 
 ```rust
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum WanScope {
+pub(crate) enum WanScope {
     Default,
     Explicit(Box<[WanId]>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct BucketKey<K> {
-    qos: Qos,
-    wans: WanScope,
-    client: Option<K>,
+pub(crate) struct BucketKey<K> {
+    pub(crate) qos: Qos,
+    pub(crate) wans: WanScope,
+    pub(crate) client: Option<K>,
 }
 ```
 
-* **"All hosts through the same class" mode:** the caller passes `client: None`. All flows sharing `(qos, wans)` resolve to the same `BucketKey` and receive the exact same `ClassId`.
+* **Shared vs per-client buckets:** `client: None` maps all matching `(qos, wans)` flows to one `ClassId`; `client: Some(key)` isolates each client in its own bucket and HTB class.
+* **`wans` normalization:** `WanScope::from_opt(None)` selects `WanScope::Default` with zero heap allocations. `WanScope::from_opt(Some(slice))` sorts and deduplicates the slice into `WanScope::Explicit(Box<[WanId]>)`, and `register_explicit_wans` probes any previously unseen WAN interface names via `TcSocket::get_link_by_name`.
+* **Policy changes without `tc class change`:** Calling `allocate` with a changed `Qos` resolves to a different `BucketKey` and allocates a new `ClassId`. Existing flows hold their old `QosToken` until closed, while new flows immediately use the new class.
+* **Concurrent provisioning of a new bucket:** Each `SlotEntry<K>` carries `{ key, refcount, idle_since, provisioned: bool }`. When `allocate_ref` creates a new slot, the `BucketKey` is visible immediately with `provisioned = false` while `PoolState` is unlocked for Netlink I/O. Concurrent callers hitting the same key increment `refcount` and also run idempotent `ensure_htb_root` / `upsert_htb_class` calls (`AllocOutcome::ReusedExisting { needs_provision: true }`). Once provisioning finishes, `mark_provisioned` sets `provisioned = true` so subsequent hits take the zero-syscall `ProvisionPlan::Ready` fast path.
+* **Symmetric rate/ceil:** Each provisioned `HtbClassSpec` sets `rate_kbps = rate`, `ceil_kbps = rate`, and `mtu` from the target interface's `TrackedIface.mtu`.
 
-* **"Dedicated class per host" mode:** the caller passes `client: Some(local_ip)`. Each unique client gets its own `BucketKey` and an isolated HTB class.
+### 4.3. `ClassId` Allocator, `Drop` Fast-Path, and Rollback (`allocator.rs`)
 
-* **`wans` normalization:** When `None` is passed, `WanScope::Default` is used with zero heap allocations. When `Some(slice)` is passed, the slice is sorted and deduplicated prior to lookup.
+1. **Bounded FIFO Free-List:** `ClassAllocator::new(min_class, max_class)` pre-allocates `slots: Vec<Option<SlotEntry<K>>>` of size `max_class - min_class + 1` (indexed by `id.get() - min_class`) and populates `free_list: VecDeque<ClassId>` in ascending order `min_class..=max_class`. Fresh allocations always pop from the front (`pop_front()`), and GC reclamations push to the back (`push_back()`), maximizing cooldown time before a `ClassId` is reused against stale `conntrack` marks.
+2. **Synchronous `Drop` Fast-Path:** `QosToken::drop` calls `release_ref(id)` under `std::sync::Mutex<PoolState>`: it decrements `refcount` and, on reaching `0`, stamps `idle_since = Some(Instant::now())`. Zero syscalls occur inside `Drop`.
+3. **Hard-error Rollback:** If `allocate_ref` fails with a non-not-found Netlink error while provisioning a newly allocated or evicted slot, `rollback_if_unshared(class_id, &key)` removes the slot and pushes `class_id` back onto `free_list` only if `refcount == 1` and the slot still holds `expected_key`.
 
-* **Seamless policy updates:** If a rule's rate limit changes in external configuration (e.g., from `5 Mbps` to `10 Mbps`), the caller simply calls `allocate` with the new `Qos`. Existing flows continue holding their `QosToken` for the old `ClassId` until they close, while new flows immediately receive the new `ClassId` — avoiding in-place kernel class mutations (`tc class change`) or rewriting `ct mark` entries.
+### 4.4. Garbage Collection and Pool Exhaustion (`worker.rs`, `allocator.rs`)
 
-### 4.2. `ClassId` Allocator and `conntrack` Collision Protection
+Every `gc_interval` (using `MissedTickBehavior::Delay`), `run_gc_pass` locks `PoolState` and calls `collect_expired(now, idle_grace)`:
 
-1. **FIFO Free-List:** Available identifiers (`1..=16383`) are stored in a double-ended queue (`VecDeque<ClassId>`). New allocations always pop from the front (`pop_front`), while IDs reclaimed by GC are pushed to the back (`push_back`). This maximizes the cooldown interval before any `ClassId` is reused, preventing stale `conntrack` entries carrying an outdated `ct mark` from accidentally matching a newly created bucket.
+* **Grace expiration:** Slots with `refcount == 0` and `now - idle_since >= idle_grace` are removed from `slots` and `buckets`, their `ClassId` is pushed to the back of `free_list`, and their `UP` target interfaces are collected. After releasing `PoolState`, the worker issues one `TcSocket::delete_htb_classes_batch(ifindex, &class_ids)` call per affected `ifindex`.
+* **Short-pause caching:** If `allocate` matches an existing idle slot before `idle_grace` expires, `refcount` returns to `1`, `idle_since` is cleared, and if `provisioned` is already `true`, `allocate_ref` returns immediately with zero kernel calls.
+* **Emergency eviction:** If `free_list` is empty during `allocate_or_reuse`, `ClassAllocator` scans `slots` for the `refcount == 0` entry with the earliest `idle_since`, replaces it in place (reusing its `ClassId` and incrementing `metrics.evictions`), and `allocate_ref` deletes that `ClassId` from any `UP` interfaces where the evicted bucket was present (`stale_ifindexes`) that are not targets of the new bucket before upserting the new class specs. If every slot in `min_class..=max_class` has `refcount > 0`, `allocate_or_reuse` returns `Err(PoolError::Exhausted)`.
 
-2. **Fast-Path on `Drop`:** `release_ref(id)` executes synchronously under a brief in-memory lock: it decrements `refcount` and, upon reaching `0`, records `idle_since = Some(Instant::now())`. No `nlink-tc` syscalls are ever issued inside `Drop`, ensuring that bulk connection teardowns (e.g., during `ctnetlink` `ENOBUFS` reconciliation) never stall packet-processing workers.
-
-### 4.3. Garbage Collection (GC) and Pool Exhaustion Handling
-
-Every `gc_interval`, the background worker scans slots with `refcount == 0`:
-
-* If `now - idle_since >= idle_grace`, the slot is removed from the registry, `TcSocket::delete_htb_classes_batch` deletes the corresponding HTB classes on the affected interfaces, and the `ClassId` is appended to the tail of `free_list`.
-
-* **Short-pause caching:** If a client closes a connection and opens a new one with identical parameters 2 seconds later (before `idle_grace` expires), `allocate` hits the existing slot, clears `idle_since = None`, increments `refcount` to `1`, and returns a `QosToken` in $O(1)$ without touching the kernel (`rtnl_lock` is completely bypassed).
-
-* **Emergency eviction:** If `free_list` is empty during `allocate`, the pool immediately evicts the oldest slot with `refcount == 0` (ignoring `idle_grace`), deletes it from the kernel, and reuses its `ClassId`. If all 16,383 slots are actively referenced (`refcount > 0`), `Err(PoolError::Exhausted)` is returned.
-
-## 5. Interface Tracking and Self-Healing (`nlink-tc`)
-
-On OpenWrt, network interfaces (`br-lan`, `eth0`, `pppoe-wan`, `wg0`) are dynamic: they may appear after the daemon starts or be recreated during PPPoE/LTE reconnects (`ifdown`/`ifup`), and `netifd` or `fw4` may wipe root `qdisc`s.
+## 5. Interface Tracking and Self-Healing (`iface.rs`, `worker.rs`, `pool.rs`)
 
 ### 5.1. Interface State Cache (`InterfaceTable`)
 
-`qos-pool` maintains an in-memory map of tracked interfaces (covering `lan_iface`, `default_wans`, and all interfaces referenced by active `WanScope::Explicit` buckets):
+`InterfaceTable` tracks `lan_iface`, deduplicated `default_wans`, and a `HashMap<String, TrackedIface>` covering `lan_iface`, `default_wans`, and all interfaces referenced by `WanScope::Explicit` allocations:
 
 ```rust
-struct TrackedIface {
-    name: String,
-    ifindex: Option<u32>,
-    is_up: bool,
-    root_installed: bool,
-    mtu: u32,
+pub(crate) struct TrackedIface {
+    pub(crate) name: String,
+    pub(crate) ifindex: Option<u32>,
+    pub(crate) is_up: bool,
+    pub(crate) root_installed: bool,
+    pub(crate) mtu: u32, // defaults to 1500 until probed or updated via LinkInfo
 }
 ```
 
-### 5.2. Handling `TcMonitor` Events (`RTMGRP_LINK | RTMGRP_TC`)
+### 5.2. Background Worker Event Loop (`worker.rs`)
 
-The background worker continuously consumes events from `nlink_tc::TcMonitor`:
+`spawn_worker` runs a single Tokio task driving `tokio::select! { biased; ... }` in priority order:
 
-1. **`TcEvent::LinkUpdated(info)`:**
+1. **`shutdown_tx.notified()`** — exits the loop immediately (alongside `shutdown.load(Ordering::Acquire)`).
+2. **`monitor.next_event()`** (`RTMGRP_LINK | RTMGRP_TC`):
+   * **`TcEvent::LinkUpdated(info)`:** Updates `ifindex`, `is_up`, and `mtu` in `InterfaceTable`. Clears `root_installed` if `!info.is_up || ifindex_changed`. If `info.is_up` and the interface came up, changed `ifindex`, changed `mtu`, or has `!root_installed`, immediately runs `reconcile_interface(info.ifindex)`.
+   * **`TcEvent::LinkDeleted { ifindex, name }`:** Matches by `name` (falling back to `ifindex`) and marks `is_up = false`, `ifindex = None`, `root_installed = false`. All buckets in `ClassAllocator` are preserved in memory; while down, GC skips kernel deletes for that interface.
+   * **`TcEvent::QdiscDeleted { ifindex, handle }` (`handle == TC_H_MAJOR_1`)** and **`TcEvent::QdiscChanged { ifindex, handle, kind }` (`handle == TC_H_MAJOR_1 && kind != "htb"`):** Clears `root_installed` and, if the interface is `UP`, immediately triggers `reconcile_interface(ifindex)`. Other qdisc handles or `"htb"` change notifications are ignored.
+   * **`Err(TcError::Overrun)` (`ENOBUFS`):** Increments `metrics.overruns`, logs a `tracing::warn!`, and invokes `reconcile_all_tracked` (re-probing all tracked interface names via `get_link_by_name` and reconciling every `UP` interface). Other `TcMonitor` read errors are logged without stopping the worker.
+3. **`gc_tick.tick()`** — runs `run_gc_pass` every `gc_interval`.
+4. **`reconcile_tick.tick()`** — runs `reconcile_all_tracked` every `reconcile_interval` as a failsafe sweep.
 
-   * If the interface name is present in `InterfaceTable`:
+### 5.3. Scoped Reconciliation (`reconcile_interface`)
 
-     * Updates `ifindex` and `is_up`.
-
-     * If the interface transitioned to `is_up == true` (or acquired a new `ifindex` after a virtual tunnel recreation), the worker immediately triggers **`reconcile_interface`**.
-
-2. **`TcEvent::LinkDeleted { ifindex, .. }`:**
-
-   * Marks the interface as `is_up = false`, `ifindex = None`, `root_installed = false`.
-
-   * Active buckets in memory are **preserved**: as long as their `QosToken`s remain alive, classes stay in the registry and are automatically re-applied once the interface comes back up. While an interface is `Down`, GC skips `delete_htb_classes_batch` calls for that `ifindex` to avoid `ENODEV` errors.
-
-3. **`TcEvent::QdiscDeleted { ifindex, handle }` / `QdiscChanged`:**
-
-   * If the root `qdisc` (`handle == TC_H_MAJOR_1`) on a tracked `UP` interface is deleted or overwritten, the worker resets `root_installed = false` and immediately triggers `reconcile_interface`.
-
-### 5.3. Reconciliation Procedure (`reconcile_interface`)
-
-Triggered reactively on `TcMonitor` events as well as periodically every `reconcile_interval` (serving as a failsafe if netlink events are dropped due to `TcError::Overrun` / `ENOBUFS`):
-
-1. **Root qdisc verification:** Checks for `htb 1:` via `TcSocket::has_htb_root(ifindex)`. If missing, installs it using `TcSocket::ensure_htb_root(ifindex, ClassId::DEFAULT_MINOR)`.
-
-2. **Active class restoration:** Collects all buckets in the registry (including those in `idle_grace`) targeting this interface (`lan_iface` when `download_kbps.is_some()`, or a WAN interface when `upload_kbps.is_some()`), and calls `TcSocket::upsert_htb_class(ifindex, spec)`.
-
-3. **Orphan cleanup:** Dumps all existing classes under `1:` in the kernel via `TcSocket::dump_htb_classes(ifindex)`. Any `class_id` absent from `qos-pool`'s registry (e.g., left over from a previous daemon crash) is removed via `TcSocket::delete_htb_classes_batch`.
+1. **Root qdisc verification:** Increments `metrics.reconcile_runs`. Calls `TcSocket::has_htb_root(ifindex)`; if absent, installs `htb 1: default ffff` via `ensure_htb_root(ifindex, ClassId::DEFAULT_MINOR)`, increments `repairs`, and sets `root_installed = true`.
+2. **Desired class restoration:** Snapshots all buckets in `ClassAllocator` (both active and in `idle_grace`), filters to buckets targeting `ifindex` (`lan_iface` for `download_kbps`, or matching default/explicit WAN for `upload_kbps`) with each interface's current `mtu`, and calls `TcSocket::upsert_htb_class(ifindex, spec)`.
+3. **Scoped orphan cleanup:** Calls `TcSocket::dump_htb_classes(ifindex)` and computes `filter_scoped_orphans` — collecting only kernel `class_id`s that fall **inside `min_class..=max_class`** and are absent from the desired set. Removes those orphans with `delete_htb_classes_batch` and adds `orphans.len()` to `reconcile_repairs`. Static or external classes outside `min_class..=max_class` are never touched.
+4. **Transient disappearance tolerance:** If any Netlink call during `reconcile_interface`, `allocate_ref`, or `run_gc_pass` fails with `TcError::is_not_found()` (`ENODEV` / `ENOENT`), the interface is marked down in `InterfaceTable` without failing reconciliation or `allocate`.
 
 ## 6. Component Interaction Diagram
 
 ```text
-+-------------------------------------------------------------------+
-|                         External Consumer                         |
-|                   (e.g., nfqueue-dpi daemon)                      |
-+-------------------------------------------------------------------+
-        | 1. allocate(qos, wans, client)           | 4. Drop(QosToken)
-        v                                          v
-+-------------------------------------------------------------------+
-|                             qos-pool                              |
-|  +-------------------------------------------------------------+  |
-|  | QosPoolInner (State Machine & Registry)                     |  |
-|  |  - Map<BucketKey, ClassId>   - FreeList (FIFO 1..16383)     |  |
-|  |  - Slots[ClassId] { refcount, idle_since }                  |  |
-|  |  - InterfaceTable { lan_iface, default_wans, explicit_wans }|  |
-|  +-------------------------------------------------------------+  |
-|        | 2. ensure_htb_root /            ^ 3. LinkUpdated /       |
-|        |    upsert_htb_class /           |    QdiscDeleted /      |
-|        |    delete_htb_classes_batch     |    Overrun (ENOBUFS)   |
-+--------|---------------------------------|------------------------+
-         v                                 |
-+-------------------------------------------------------------------+
-|                             nlink-tc                              |
-|  +-----------------------------+  +----------------------------+  |
-|  | TcSocket (NETLINK_ROUTE)    |  | TcMonitor (Multicast)      |  |
-|  | - RTM_NEWQDISC / GETQDISC   |  | - RTMGRP_LINK              |  |
-|  | - RTM_NEWTCLASS / DELTCLASS |  | - RTMGRP_TC                |  |
-|  | - rtab/ctab/burst math      |  |                            |  |
-|  +-----------------------------+  +----------------------------+  |
-+-------------------------------------------------------------------+
++-----------------------------------------------------------------------+
+|                           External Consumer                           |
+|                     (e.g., nfqueue-dpi daemon)                        |
++-----------------------------------------------------------------------+
+        | 1. allocate / allocate_ref /            | 4. Drop(QosToken)
+        |    set_default_wans / shutdown          v  (sync refcount--)
+        v
++-----------------------------------------------------------------------+
+|                               qos-pool                                |
+|  +-----------------------------------------------------------------+  |
+|  | QosPoolInner<K>                                                 |  |
+|  |  - std::sync::Mutex<PoolState<K>> (never held across .await)    |  |
+|  |    * ClassAllocator<K>: BucketMap, Slots[min..=max], FIFO       |  |
+|  |    * InterfaceTable: lan_iface, default_wans, explicit WANs     |  |
+|  |  - MetricsCounters (AtomicU64) + Worker (TcMonitor + GC + Tick) |  |
+|  +-----------------------------------------------------------------+  |
+|        | 2. get_link_by_name /               ^ 3. LinkUpdated /       |
+|        |    ensure_htb_root /                |    LinkDeleted /       |
+|        |    upsert_htb_class /               |    QdiscDeleted|Changed|
+|        |    dump_htb_classes /               |    Overrun (ENOBUFS)   |
+|        |    delete_htb_classes_batch         |                        |
++--------|-------------------------------------|------------------------+
+         v                                     |
++-----------------------------------------------------------------------+
+|                               nlink-tc                                |
+|  +-------------------------------+  +------------------------------+  |
+|  | TcSocket (NETLINK_ROUTE)      |  | TcMonitor (Multicast)        |  |
+|  | - RTM_GETLINK (name, up, mtu) |  | - RTMGRP_LINK                |  |
+|  | - RTM_NEWQDISC / GETQDISC     |  | - RTMGRP_TC                  |  |
+|  | - RTM_NEWTCLASS / DELTCLASS   |  |                              |  |
+|  | - rtab/ctab/burst/64-bit math |  |                              |  |
+|  +-------------------------------+  +------------------------------+  |
++-----------------------------------------------------------------------+
                                    |
                                    v
                    [ Linux Kernel: sch_htb + fq_codel ]
 ```
 
-## 7. Error Handling and Edge Cases
+## 7. Error Handling, Edge Cases, and Verification
 
-| Scenario | `qos-pool` Behavior |
+### Edge Case Behavior
+
+| Scenario | Implemented `qos-pool` Behavior |
 | :--- | :--- |
-| `qos.is_unlimited()` (`None`, `None`) | Returns `Ok(QosToken { class_id: None })` without touching the registry or `nlink-tc`. `token.class_id()` returns `0`. |
-| Target interface does not exist yet or is `DOWN` during `allocate` | Registers the bucket in memory, allocates a `ClassId`, and returns `Ok(QosToken)`. Kernel classes are created only on currently `UP` interfaces; remaining interfaces are provisioned automatically upon receiving `TcEvent::LinkUpdated(is_up=true)`. |
-| `upload_kbps.is_some()`, but `default_wans` is empty (or `Some(&[])` is passed) | Creates the download class on `lan_iface` and skips upload classes. If WAN interfaces are later added via `set_default_wans`, upload classes are provisioned automatically. |
-| `TcMonitor` event socket buffer overrun (`TcError::Overrun` / `ENOBUFS`) | The background worker logs a warning and triggers an immediate full reconciliation of all interfaces in `InterfaceTable` via `TcSocket`. |
-| Exhaustion of all 16,383 `ClassId` slots under active load | Evicts all `idle` (`refcount == 0`) buckets first; if no free slots remain, returns `Err(PoolError::Exhausted)`. |
+| `PoolConfig` invalid (`lan_iface` blank, `min_class < 1`, `max_class > 0xFFFE`, `min_class > max_class`, or zero duration) | `QosPool::start(cfg)` returns `Err(PoolError::InvalidConfig(_))` before opening sockets or spawning the worker. |
+| `Qos` has `Some(0)` in `download_kbps` or `upload_kbps` | `allocate` / `allocate_ref` returns `Err(PoolError::InvalidRate)` before modifying `ClassAllocator`. |
+| `qos.is_unlimited()` (`None`, `None`) | Returns `Ok(QosToken { class_id: None })` (`token.class_id() == 0`) or `Ok(None)` from `allocate_ref` without touching `ClassAllocator` or `nlink-tc`. |
+| Target interface does not exist yet or is `DOWN` during `allocate` | Registers the bucket in memory, allocates a `ClassId`, and returns `Ok(QosToken)`. Kernel classes are created only on `UP` interfaces; remaining interfaces are provisioned upon `TcEvent::LinkUpdated` or periodic reconciliation. |
+| `ENODEV` / `ENOENT` (`TcError::is_not_found()`) mid-provisioning | Marks the interface down in `InterfaceTable` and completes `allocate` without rolling back the slot. |
+| Other `TcError` during initial slot provisioning | Rolls back the slot via `rollback_if_unshared` (only if `refcount == 1` and key matches) and returns `Err(PoolError::Netlink(err))`. |
+| `upload_kbps.is_some()`, with empty `default_wans` or `Some(&[])` | Creates the download class on `lan_iface` (if `download_kbps.is_some()` and LAN is `UP`) and skips upload classes. Later `set_default_wans` updates reconcile new default WANs automatically. |
+| `TcMonitor` overrun (`TcError::Overrun` / `ENOBUFS`) | Increments `PoolMetrics::overruns`, logs a `tracing::warn!`, probes all tracked interfaces, and reconciles every `UP` interface. |
+| Exhaustion of `min_class..=max_class` | Evicts the oldest `idle` (`refcount == 0`) slot, deletes stale kernel classes on interfaces not used by the new bucket, and reuses its `ClassId`. If all slots have `refcount > 0`, returns `Err(PoolError::Exhausted)`. |
+| Static HTB classes outside `min_class..=max_class` | Left untouched by `reconcile_interface` (`filter_scoped_orphans` only deletes unknown classes inside `min_class..=max_class`). |
+| Operations after `QosPool::shutdown()` | `shutdown()` stops and joins the worker while preserving kernel HTB qdiscs/classes; subsequent `allocate`, `allocate_ref`, and `set_default_wans` calls return `Err(PoolError::Shutdown)`. |
 
+### Verification Coverage
+
+* **Unit tests (`crates/qos-pool/src/*.rs` — 19 tests via `./crates/qos-pool/run-tests.sh -u`):** cover `ClassId` bounds, `Qos` validation, `WanId` conversions, `PoolConfig::validate`, `WanScope` canonicalization, FIFO allocation/GC cooldown, oldest-idle emergency eviction, `PoolError::Exhausted`, unshared rollback, `InterfaceTable` target/failover/ifindex-swap transitions, synchronous `QosToken::drop`, `run_gc_pass`, `handle_monitor_event`, and `start`/`shutdown` lifecycle.
+* **Rootless netns integration tests (`crates/qos-pool/tests/netns_pool.rs` — 4 tests via `./crates/qos-pool/run-tests.sh -i` inside `unshare -Urn`):** verify end-to-end dummy interface HTB lifecycle with custom MTUs, `tc class show` kernel state, short-pause reuse, `idle_grace` batched GC deletion, emergency eviction with stale WAN cleanup, `PoolError::Exhausted`, `set_default_wans` failover with static class preservation (`50` and `20000` outside `100..=200`), and self-healing after external `tc qdisc del` and `ip link` down/up flaps.

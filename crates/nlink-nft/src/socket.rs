@@ -186,7 +186,9 @@ fn parse_ext_ack(mut data: &[u8], flags: u16) -> (String, Option<u32>) {
         let val = &data[pos + 4..pos + alen];
         match atype {
             NLMSGERR_ATTR_MSG => {
-                let s = std::str::from_utf8(val).unwrap_or("").trim_end_matches('\0');
+                let s = std::str::from_utf8(val)
+                    .unwrap_or("")
+                    .trim_end_matches('\0');
                 msg = s.to_string();
             }
             NLMSGERR_ATTR_OFFS if val.len() >= 4 => {

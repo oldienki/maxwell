@@ -257,7 +257,7 @@ where
     ) -> Result<QosToken<K>, PoolError> {
         let class_id = self.allocate_ref(qos, wans, client).await?;
         Ok(QosToken {
-            class_id: class_id,
+            class_id,
             pool: Arc::clone(&self.inner),
         })
     }
@@ -433,8 +433,10 @@ where
 
                     let spec = HtbClassSpec {
                         class_id: class_id.get(),
+                        parent_class_id: None,
                         rate_kbps: target.rate_kbps,
                         ceil_kbps: target.rate_kbps,
+                        burst_kb: None,
                         mtu: target.mtu,
                     };
                     match self

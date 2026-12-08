@@ -253,8 +253,10 @@ impl InterfaceTable {
         {
             return Some(HtbClassSpec {
                 class_id: class_id.get(),
+                parent_class_id: None,
                 rate_kbps: dl_kbps,
                 ceil_kbps: dl_kbps,
+                burst_kb: None,
                 mtu: lan.mtu,
             });
         }
@@ -271,8 +273,10 @@ impl InterfaceTable {
                 {
                     return Some(HtbClassSpec {
                         class_id: class_id.get(),
+                        parent_class_id: None,
                         rate_kbps: ul_kbps,
                         ceil_kbps: ul_kbps,
+                        burst_kb: None,
                         mtu: entry.mtu,
                     });
                 }

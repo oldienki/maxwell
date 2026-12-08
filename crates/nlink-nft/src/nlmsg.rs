@@ -54,6 +54,12 @@ impl MsgBuilder {
         self.buf[start..start + 4].copy_from_slice(&len.to_ne_bytes());
     }
 
+    /// ORs additional `nlmsg_flags` onto the header previously opened at `start`.
+    pub(crate) fn set_flags(&mut self, start: usize, add_flags: u16) {
+        let cur = u16::from_ne_bytes(self.buf[start + 6..start + 8].try_into().unwrap());
+        self.buf[start + 6..start + 8].copy_from_slice(&(cur | add_flags).to_ne_bytes());
+    }
+
     /// Appends a raw TLV attribute with 4-byte trailing zero padding.
     pub fn put_attr(&mut self, attr_type: u16, data: &[u8]) {
         let total_len = (4 + data.len()) as u16;
@@ -135,4 +141,3 @@ mod tests {
         assert_eq!(outer_type, 1 | NLA_F_NESTED);
     }
 }
-
