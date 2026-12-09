@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 authors = ["Alexey Sudachen <the@oldienki.xyz>"]
 license = "MIT OR Apache-2.0"
@@ -17,11 +17,11 @@ repository = "https://github.com/oldienki/maxwell"
 rust-version = "1.85"
 
 [workspace.dependencies]
-nlink-nft = { path = "crates/nlink-nft", version = "0.1.4" }
-nlink-tc = { path = "crates/nlink-tc", version = "0.1.4" }
-qos-pool = { path = "crates/qos-pool", version = "0.1.4" }
-wildcard-dns = { path = "crates/wildcard-dns", version = "0.1.4" }
-core = { path = "crates/core", version = "0.1.4" }
+nlink-nft = { path = "crates/nlink-nft", version = "0.1.5" }
+nlink-tc = { path = "crates/nlink-tc", version = "0.1.5" }
+qos-pool = { path = "crates/qos-pool", version = "0.1.5" }
+wildcard-dns = { path = "crates/wildcard-dns", version = "0.1.5" }
+core = { path = "crates/core", version = "0.1.5" }
 libc = "0.2"
 thiserror = "2.0"
 tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time", "macros"] }
