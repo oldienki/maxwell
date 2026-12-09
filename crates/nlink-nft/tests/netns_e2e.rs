@@ -1045,3 +1045,133 @@ fn test_del_chain_absent_returns_kernel_enoent() {
     cleanup.destroy_table(Family::Inet, "k4dpi_neg_e2e");
     cleanup.commit().expect("cleanup");
 }
+
+#[test]
+#[ignore = "requires netns"]
+fn test_wildcard_ifname_prefix_matches_subinterfaces_only() {
+    for (a, b) in [
+        ("br-wld", "p-br"),
+        ("br-wld.10", "p-vlan"),
+        ("br-wld2", "p-sib"),
+    ] {
+        assert!(
+            Command::new("ip")
+                .args(["link", "add", a, "type", "veth", "peer", "name", b])
+                .status()
+                .expect("ip link add")
+                .success()
+        );
+        for dev in [a, b] {
+            assert!(
+                Command::new("ip")
+                    .args(["link", "set", dev, "up"])
+                    .status()
+                    .expect("ip link set up")
+                    .success()
+            );
+        }
+    }
+    for (cidr, dev, peer, mac) in [
+        ("10.200.1.1/24", "br-wld", "10.200.1.2", "02:00:00:00:01:01"),
+        (
+            "10.200.2.1/24",
+            "br-wld.10",
+            "10.200.2.2",
+            "02:00:00:00:01:02",
+        ),
+        (
+            "10.200.3.1/24",
+            "br-wld2",
+            "10.200.3.2",
+            "02:00:00:00:01:03",
+        ),
+    ] {
+        assert!(
+            Command::new("ip")
+                .args(["addr", "add", cidr, "dev", dev])
+                .status()
+                .expect("ip addr add")
+                .success()
+        );
+        assert!(
+            Command::new("ip")
+                .args(["neigh", "replace", peer, "lladdr", mac, "dev", dev])
+                .status()
+                .expect("ip neigh replace")
+                .success()
+        );
+    }
+
+    let mut sock = NftSocket::open().expect("open socket");
+    let mut batch = sock.batch();
+    batch.destroy_table(Family::Inet, "k4dpi_wildcard_e2e");
+    batch.add_table(Family::Inet, "k4dpi_wildcard_e2e");
+    batch.add_chain(
+        Family::Inet,
+        "k4dpi_wildcard_e2e",
+        &ChainSpec {
+            name: "out".into(),
+            hook: Hook::Output,
+            priority: 0,
+            policy_accept: true,
+        },
+    );
+    batch.add_rule(
+        Family::Inet,
+        "k4dpi_wildcard_e2e",
+        "out",
+        &RuleSpec {
+            stmts: vec![
+                Stmt::MatchOifName {
+                    name: "br-wld".into(),
+                    invert: false,
+                },
+                Stmt::Counter,
+                Stmt::Accept,
+            ],
+        },
+    );
+    batch.add_rule(
+        Family::Inet,
+        "k4dpi_wildcard_e2e",
+        "out",
+        &RuleSpec {
+            stmts: vec![
+                Stmt::MatchOifName {
+                    name: "br-wld.*".into(),
+                    invert: false,
+                },
+                Stmt::Counter,
+                Stmt::Accept,
+            ],
+        },
+    );
+    batch.commit().expect("commit wildcard rules");
+
+    let tx = UdpSocket::bind("0.0.0.0:0").expect("bind udp");
+    for _ in 0..2 {
+        tx.send_to(b"br", "10.200.1.2:9999").expect("send br");
+    }
+    for _ in 0..3 {
+        tx.send_to(b"vlan", "10.200.2.2:9999").expect("send vlan");
+    }
+    for _ in 0..4 {
+        tx.send_to(b"sib", "10.200.3.2:9999").expect("send sib");
+    }
+
+    let dump = nft_list_table("inet", "k4dpi_wildcard_e2e");
+    assert!(
+        dump.contains(r#"oifname "br-wld" counter packets 2"#),
+        "expected 2 packets on exact br-lan:
+{dump}"
+    );
+    assert!(
+        dump.contains(r#"oifname "br-wld.*" counter packets 3"#),
+        "expected 3 packets on wildcard br-lan.*:
+{dump}"
+    );
+
+    let mut cleanup = sock.batch();
+    cleanup.destroy_table(Family::Inet, "k4dpi_wildcard_e2e");
+    cleanup.commit().expect("cleanup");
+}

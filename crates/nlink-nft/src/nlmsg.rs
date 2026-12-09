@@ -98,6 +98,22 @@ impl MsgBuilder {
         self.put_attr(attr_type, &buf);
     }
 
+    /// Appends an interface name or trailing `*` prefix match attribute.
+    ///
+    /// Exact names emit a 16-byte NUL-padded `IFNAMSIZ` buffer. Patterns ending
+    /// with `*` (and a non-empty prefix up to 15 bytes) emit raw prefix bytes
+    /// without a trailing NUL so `nf_tables` `cmp` performs prefix matching.
+    pub fn put_ifname_pattern(&mut self, attr_type: u16, pattern: &str) {
+        if let Some(prefix) = pattern.strip_suffix('*')
+            && !prefix.is_empty()
+        {
+            let copy_len = prefix.len().min(15);
+            self.put_attr(attr_type, &prefix.as_bytes()[..copy_len]);
+            return;
+        }
+        self.put_ifname(attr_type, pattern);
+    }
+
     /// Opens a nested TLV container (`NLA_F_NESTED`) and returns its header offset.
     pub fn begin_nested(&mut self, attr_type: u16) -> usize {
         let start = self.buf.len();
@@ -139,5 +155,44 @@ mod tests {
         let outer_type = u16::from_ne_bytes([bytes[2], bytes[3]]);
         assert_eq!(outer_len, 12);
         assert_eq!(outer_type, 1 | NLA_F_NESTED);
+    }
+
+    #[test]
+    fn test_put_ifname_pattern_triad() {
+        // Happy path: trailing `*` omits trailing NUL and emits exact prefix bytes.
+        let mut b = MsgBuilder::new();
+        b.put_ifname_pattern(1, "br-lan.*");
+        let bytes = b.into_bytes();
+        // nla_len = 4 + 7 = 11; 4-byte aligned total = 12.
+        assert_eq!(bytes.len(), 12);
+        assert_eq!(u16::from_ne_bytes([bytes[0], bytes[1]]), 11);
+        assert_eq!(&bytes[4..11], b"br-lan.");
+        assert_eq!(bytes[11], 0);
+
+        // Edge cases: 1-byte prefix, 15-byte prefix, and exact 16-byte NUL-padded name.
+        let mut b1 = MsgBuilder::new();
+        b1.put_ifname_pattern(1, "a*");
+        let bytes1 = b1.into_bytes();
+        assert_eq!(u16::from_ne_bytes([bytes1[0], bytes1[1]]), 5);
+        assert_eq!(&bytes1[4..5], b"a");
+
+        let mut b15 = MsgBuilder::new();
+        b15.put_ifname_pattern(1, "123456789012345*");
+        let bytes15 = b15.into_bytes();
+        assert_eq!(u16::from_ne_bytes([bytes15[0], bytes15[1]]), 19);
+        assert_eq!(&bytes15[4..19], b"123456789012345");
+
+        let mut exact = MsgBuilder::new();
+        exact.put_ifname_pattern(1, "br-lan");
+        let exact_bytes = exact.into_bytes();
+        assert_eq!(u16::from_ne_bytes([exact_bytes[0], exact_bytes[1]]), 20);
+        assert_eq!(&exact_bytes[4..10], b"br-lan");
+        assert!(exact_bytes[10..20].iter().all(|&x| x == 0));
+
+        // Negative / fallback case: bare `*` or empty falls back safely without panicking.
+        let mut bare = MsgBuilder::new();
+        bare.put_ifname_pattern(1, "*");
+        let bare_bytes = bare.into_bytes();
+        assert_eq!(u16::from_ne_bytes([bare_bytes[0], bare_bytes[1]]), 20);
     }
 }

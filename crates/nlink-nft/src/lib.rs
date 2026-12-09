@@ -734,7 +734,7 @@ fn emit_stmt<I: Iterator<Item = String>>(msg: &mut MsgBuilder, stmt: &Stmt, anon
                 m.put_u32_be(NFTA_CMP_SREG, NFT_REG32_00);
                 m.put_u32_be(NFTA_CMP_OP, if *invert { NFT_CMP_NEQ } else { NFT_CMP_EQ });
                 let d = m.begin_nested(NFTA_CMP_DATA);
-                m.put_ifname(NFTA_DATA_VALUE, name);
+                m.put_ifname_pattern(NFTA_DATA_VALUE, name);
                 m.end_nested(d);
             });
         }
@@ -747,7 +747,7 @@ fn emit_stmt<I: Iterator<Item = String>>(msg: &mut MsgBuilder, stmt: &Stmt, anon
                 m.put_u32_be(NFTA_CMP_SREG, NFT_REG32_00);
                 m.put_u32_be(NFTA_CMP_OP, if *invert { NFT_CMP_NEQ } else { NFT_CMP_EQ });
                 let d = m.begin_nested(NFTA_CMP_DATA);
-                m.put_ifname(NFTA_DATA_VALUE, name);
+                m.put_ifname_pattern(NFTA_DATA_VALUE, name);
                 m.end_nested(d);
             });
         }
@@ -1648,5 +1648,49 @@ mod tests {
             encode_interval_elems(&[(KeyValue::Proto(6), KeyValue::Proto(6))]),
             Err(NftError::InvalidSpec(_))
         ));
+    }
+
+    #[test]
+    fn happy_path_wildcard_ifname_stmt_wire_bytes() {
+        let mut sock = NftSocket::open().expect("open netfilter socket");
+        let mut batch = sock.batch();
+        batch.add_rule(
+            Family::Inet,
+            "k4dpi",
+            "forward",
+            &RuleSpec {
+                stmts: vec![
+                    Stmt::MatchIifName {
+                        name: "br-lan.*".into(),
+                        invert: false,
+                    },
+                    Stmt::MatchOifName {
+                        name: "eth1".into(),
+                        invert: false,
+                    },
+                    Stmt::Accept,
+                ],
+            },
+        );
+        let (_sock, bytes, _) = batch.finish_bytes();
+        let msgs = parse_nlmsgs(&bytes);
+        let exprs = parse_rule_exprs(msgs[1].3);
+        let cmp0_data = exprs[1]
+            .1
+            .iter()
+            .find(|(t, _)| *t == NFTA_CMP_DATA)
+            .expect("iif cmp data");
+        let val0 = parse_nlattrs(&cmp0_data.1);
+        assert_eq!(val0[0], (NFTA_DATA_VALUE, b"br-lan.".as_slice()));
+
+        let cmp1_data = exprs[3]
+            .1
+            .iter()
+            .find(|(t, _)| *t == NFTA_CMP_DATA)
+            .expect("oif cmp data");
+        let val1 = parse_nlattrs(&cmp1_data.1);
+        assert_eq!(val1[0].0, NFTA_DATA_VALUE);
+        assert_eq!(val1[0].1.len(), 16);
+        assert_eq!(&val1[0].1[..4], b"eth1");
     }
 }
