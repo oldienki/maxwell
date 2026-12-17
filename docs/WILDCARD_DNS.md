@@ -102,36 +102,32 @@ If the snapshot came from the same rule generation (and was tagged after the pat
 
 Because Maxwell targets embedded OpenWrt hardware (typically a 4-core **ARM `aarch64`** router with 256–512 MB RAM), `wildcard-dns` is designed around predictable latency and hard memory ceilings rather than unbounded caches.
 
-The baseline numbers below were measured directly with [`examples/dpi_bench.rs`](../crates/wildcard-dns/examples/dpi_bench.rs) in `--release` on a live **4-core `aarch64` OpenWrt router** (musl) and on an **`x86_64` dev host** (`Intel Xeon E5-2678 v3 @ 2.50 GHz`, glibc).
+The numbers below were measured directly with [`examples/dpi_bench.rs`](../crates/wildcard-dns/examples/dpi_bench.rs) in `--release` on a live **4-core `aarch64` OpenWrt router** (musl) before (`407418a`) and after (`b109842`) our ARM cache and indexing optimization wave (single-pass LUT domain normalization, inline tags and single-item IP buckets, split IPv4/IPv6 maps, structured `PatternIndex`, authoritative Half-TTL throttling, $O(1)$ windowed clock eviction, and lock-free `is_definitely_unmatched`).
 
-### Measured Baseline on a Live 4-Core `aarch64` Router
+### Measured Performance on a Live 4-Core `aarch64` Router (`Before -> After`)
 
 Maxwell's eBPF + `libndpi` pipeline inspects only the first few packets of each flow. Typical home routers see **50–300 new flows/sec**; heavy bursts reach **5,000–20,000 DPI classification events/sec**.
 
 | Operation / Workload | `home` (200 rules, 1.5k domains, 3.5k IPs) | `soho` (1k rules, 6k domains, 14k IPs) | `adblock` (10k rules, 5k domains, 10k IPs) |
 | :--- | ---: | ---: | ---: |
-| **`PatternHandle::matches` (fast hit / miss)** | 19.4 / 15.6 ns | 19.6 / 19.7 ns | 19.6 / 16.1 ns |
-| **Rule loop (50 / 100 rules, matched)** | 956 ns (50) | 1,898 ns (100) | 1,914 ns (100) |
-| **`lookup_ip` (auth hit / fallback hit / miss)** | 280 / 303 / 205 ns | 723 / 794 / 234 ns | 551 / 527 / 197 ns |
-| **`lookup_domain` (borrowed lowercase)** | 829 ns | 1,311 ns | 1,204 ns |
-| **`register_fallback` (Half-TTL throttled / write)** | 660 ns / 14.2 µs | 675 ns / 43.2 µs | 666 ns / 1.44 ms |
-| **`register_authoritative` (live renewal / brand-new)** | 3.83 µs / 10.3 µs | 5.97 µs / 39.0 µs | 5.70 µs / 1.55 ms |
-| **`sync_patterns` (CoW hot reload, median)** | **15.97 ms** | **227.05 ms** | **7,678.58 ms** |
-| **Mixed DPI (`1 thread`)** *(65% `lookup_ip`+rules, 20% `resolve`+rules, 10% fallback, 5% auth DNS)* | **393k ev/s** (2.54 µs/ev) | **210k ev/s** (4.69 µs/ev) | **250k ev/s** (3.98 µs/ev) |
-| **Mixed DPI (`4 threads`)** | **616k ev/s** (6.42 µs/ev) | **420k ev/s** (8.71 µs/ev) | **593k ev/s** (6.55 µs/ev) |
-| **1-core CPU at 200 / 5k / 20k DPI ev/s (1 thread)** | **0.05% / 1.27% / 5.09%** | **0.09% / 2.35% / 9.39%** | **0.08% / 1.99% / 7.96%** |
-| **Measured RSS delta (`/proc/self/status`, musl)** | **+1.43 MiB** (2.64 MiB peak) | **+5.70 MiB** (6.90 MiB peak) | **+7.22 MiB** (8.37 MiB peak) |
+| **`PatternHandle::matches` (fast hit / miss)** | 18.6 / 17.1 ns | 19.2 / 17.6 ns | 19.1 / 17.6 ns |
+| **`lookup_ip` (auth hit, 1–2 doms)** | 280 -> **178 ns** *(1.6×)* | 723 -> **485 ns** *(1.5×)* | 551 -> **416 ns** *(1.3×)* |
+| **`lookup_ip` (fallback hit / miss)** | **213 / 139 ns** | **513 / 141 ns** | **342 / 140 ns** |
+| **`lookup_domain` (borrowed lowercase)** | 829 -> **646 ns** | 1,311 -> **1,019 ns** | 1,204 -> **1,004 ns** |
+| **`register_fallback` (throttled / write)** | 660 -> **468 ns** / **7.5 µs** | 675 -> **484 ns** / **9.1 µs** | 666 -> **471 ns** / 1.44 ms -> **25.8 µs** *(56×)* |
+| **`register_authoritative` (throttled / new)** | **848 ns** / 10.3 -> **5.4 µs** | **878 ns** / 39.0 -> **5.2 µs** *(7.5×)* | **924 ns** / 1.55 ms -> **21.0 µs** *(74×)* |
+| **`sync_patterns` (CoW hot reload, median)** | 16.0 -> **8.22 ms** *(1.9×)* | 227 -> **51.5 ms** *(4.4×)* | 7,679 -> **187.7 ms** *(41×)* |
+| **Mixed DPI `1 thread` (fast-skip)** | 393k -> **577k ev/s** *(1.73 µs/ev)* | 210k -> **677k ev/s** *(1.41 µs/ev, 3.2×)* | 250k -> **648k ev/s** *(1.53 µs/ev, 2.6×)* |
+| **Mixed DPI `4 threads` (fast-skip)** | 616k -> **844k ev/s** | 420k -> **1.20M ev/s** *(2.9×)* | 593k -> **1.59M ev/s** *(2.7×)* |
+| **1-core CPU @ 200 / 5k / 20k ev/s (1 thr, fast-skip)** | **0.035% / 0.87% / 3.46%** | **0.028% / 0.70% / 2.81%** | **0.031% / 0.76% / 3.05%** |
+| **Peak RSS (`/proc/self/status`, musl)** | 2.64 -> **2.39 MiB** *(+1.20 MiB)* | 6.90 -> **5.68 MiB** *(−18%)* | 8.37 -> **8.19 MiB** |
 
-*(Reference `x86_64` Xeon host baseline: `home` = 1.50M ev/s on 1 thread / +1.41 MiB RSS / 4.43 ms reload; `soho` = 930k ev/s / 74.3 ms reload; `adblock` = 912k ev/s / 576.4 ms reload; `cap` at full 16,384 domains & 32,768 IPs = +17.9 MiB standalone RSS / 207.8 ms reload.)*
+*(Reference `x86_64` Xeon host results after optimization: `home` = 2.49M ev/s fast-skip / 1.82 ms reload; `soho` = 2.65M ev/s / 8.84 ms reload; `adblock` = 2.37M ev/s / 37.2 ms reload; `cap` at full 16,384 domains & 32,768 IPs = `register_authoritative (new)` dropped 28× from 171.6 µs to 6.07 µs, `sync_patterns` dropped 8.4× from 207.8 ms to 24.7 ms, and 4-thread mixed DPI rose 9.6× from 167k to 1.61M ev/s.)*
 
-**Takeaways from the live router baseline:**
-- **Hot-path matching is already fast:** Under typical home traffic (200 events/s), `wildcard-dns` uses **0.05%–0.17% of a single `aarch64` core**; even at a 20,000 events/s burst, single-threaded overhead is **5–9% of one core** (**~1.3–2.3% of a 4-core router**)—a small fraction of `libndpi`'s own packet-parsing cost.
-- **Memory is compact and predictable:** Every map and bucket has a hard cap in `RegistryConfig`. Steady-state `home` uses **+1.43 MiB** (+84 KiB for 200 rules), `soho` uses **+5.70 MiB** (+368 KiB for 1,000 rules), and even `adblock` (10,000 rules) stays under **8.4 MiB** total process RSS. Lowering caps for a 128 MB router (4,096 domains / 8,192 IPs) keeps the worst-case ceiling around **~3–5 MiB**.
-- **Measured scaling cliffs to watch:**
-  1. **L2 cache spill (`home` -> `soho`):** Random `lookup_ip` jumps from 280 ns to 723 ns once 10k `IpAddr` buckets spill past L2 cache due to pointer chasing (`HashMap -> Vec -> Arc`).
-  2. **Linear `compute_tags` on 10k rules (`adblock`):** Streaming ~3.2 MiB of pattern structs from DRAM pushes new-domain writes to 1.55 ms and `sync_patterns` to 7.68 s on `aarch64`.
-  3. **Linear eviction at full `cap`:** On `x86_64`, hitting `max_secondary_keys = 32,768` turns new-IP eviction into a ~215 µs write-lock scan, cutting 4-thread throughput sharply.
-  4. **Domain normalization cost:** Two-pass `normalize_domain` accounts for ~400 ns per call on `aarch64`, dominating `lookup_domain` (829–1,311 ns) and throttled `register_fallback` (660 ns).
+**Takeaways for OpenWrt DPI deployments:**
+- **Negligible steady-state CPU:** Under typical home traffic (200 events/s), `wildcard-dns` consumes **0.03%–0.09% of a single `aarch64` core**. Even under an extreme 20,000 DPI events/s burst with 1,000–10,000 rules, fast-skip evaluation uses **~2.8–3.5% of one core** (**< 1% of a 4-core router**)—a tiny fraction of `libndpi`'s own packet-parsing budget.
+- **Adblock-scale rule sets run comfortably on router hardware:** Structured `PatternIndex` maps (`Exact`, `Site`, `Subdomain`) cut 10,000-rule reloads from **7.68 s down to 188 ms** (41×) and new-domain ingestion from **1.55 ms down to 21 µs** (74×) on `aarch64`, with peak process RAM at **8.19 MiB**.
+- **Predictable memory footprint:** Steady-state `home` uses **+1.20 MiB** (2.39 MiB peak), `soho` uses **+4.54 MiB** (5.68 MiB peak), and lowering caps for a 128 MB router (4,096 domains / 8,192 IPs) keeps the worst-case ceiling around **~3–4 MiB**.
 
 Because `wildcard-dns` depends only on `thiserror` (no `tokio`, no `regex`), it also adds minimal binary flash footprint on OpenWrt images.
 
@@ -142,7 +138,7 @@ Because `wildcard-dns` depends only on `thiserror` (no `tokio`, no `regex`), it 
 - **Shared CDN IPs and attribution noise:** One Cloudflare or Akamai IP can serve hundreds of domains. `wildcard-dns` caps each IP bucket to the `N` most recent live domains (default `8`), selects the freshest by `(last_seen, entity_id)`, and tags every IP lookup with `Provenance` (`AuthoritativeMapped` vs `FallbackMapped`). This lets Maxwell's rule engine defer heuristic fallback matches while waiting for a real TLS SNI on the first few packets.
 - **Write-lock contention from chatty DPI events:** Calling `register_fallback` on every TLS handshake to the same host would hammer a write lock. **Half-TTL Write Throttling** checks the top bucket entry under a read lock and returns immediately whenever more than half of the fallback TTL remains—converting >95% of repeated SNI updates into lock-free-friendly reads.
 - **In-flight safety during incremental `track_pattern`:** Adding a new pattern without bumping `generation` would normally cause a subtle race where an older snapshot from the same generation misses the new tag. Tracking a `tagged_up_to` watermark on every snapshot eliminates this class of false negatives with a single integer comparison.
-- **Synchronous CoW reload vs. linear pre-tagging:** The current implementation uses a single `RwLock`, linear pattern scanning during writes/reloads, and linear victim search on eviction. This is simple, audit-friendly, and fast up to ~2,000 patterns and ~50,000 domains—far beyond a home router's needs. Because `TagSet` and internal stores are encapsulated behind immutable `PatternHandle` and `DomainSnapshot` types, Maxwell can later swap in a reversed-label trie, bitset tags, or S3-FIFO eviction without changing any caller code.
+- **Synchronous CoW reload and wildcard scaling:** `Exact`, `Site`, and `Subdomain` rules are indexed in hash maps ($O(1)$ / $O(L)$ per domain), so only `Prefix`, `Suffix`, and general `Glob` masks scan linearly during writes and reloads, and eviction inspects a bounded 64-entry clock window ($O(1)$). Because `TagSet` and internal stores sit behind immutable `PatternHandle` and `DomainSnapshot` types, Maxwell can still swap in a fast seeded hasher (such as `foldhash`), bitset tags, or async background re-tagging later without changing caller code.
 - **Unconventional leading-dot exact syntax:** Treating `example.com` as site-wide (`apex + subdomains`) and `.example.com` as exact-only (`apex`) is inverted compared to some HTTP proxy configs, but matches what home firewall users intuitively expect when blocking a service by domain name.
 
 ---
