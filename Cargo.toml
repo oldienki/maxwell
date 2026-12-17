@@ -14,7 +14,7 @@ edition = "2024"
 authors = ["Alexey Sudachen <the@oldienki.xyz>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/oldienki/maxwell"
-rust-version = "1.85"
+rust-version = "1.100.1"
 
 [workspace.dependencies]
 nlink-nft = { path = "crates/nlink-nft", version = "0.1.5" }
