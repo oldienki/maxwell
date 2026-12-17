@@ -1,15 +1,26 @@
-//! `wildcard-dns` library.
+//! `wildcard-dns`: Synchronous, zero-unsafe Deferred Pattern Resolution Registry (DPRR)
+//! for DNS wildcard matching and `IpAddr` to FQDN attribution.
+//!
+//! # Pattern Syntax
+//!
+//! | Pattern | Kind | Matches |
+//! | :--- | :--- | :--- |
+//! | `example.com` | Site | `example.com` and all subdomains (`a.example.com`, `a.b.example.com`) |
+//! | `.example.com` | Exact | Only `example.com` |
+//! | `*.example.com` | Subdomain | Only subdomains (`a.example.com`, `a.b.example.com`) |
+//! | `*` | MatchAll | Every valid normalized domain |
+//! | `cdn.*` | Prefix | Any domain starting with `cdn.` |
+//! | `*cdn.net` | Suffix | Any domain ending with `cdn.net` |
+//! | `api.*.v?.example.com` | Glob | General `*` / `?` wildcard match |
 
-pub fn crate_name() -> &'static str {
-    env!("CARGO_PKG_NAME")
-}
+#![forbid(unsafe_code)]
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+mod config;
+mod error;
+#[cfg_attr(not(test), allow(dead_code))]
+mod matcher;
+#[cfg_attr(not(test), allow(dead_code))]
+mod normalize;
 
-    #[test]
-    fn returns_crate_name() {
-        assert_eq!(crate_name(), "wildcard-dns");
-    }
-}
+pub use config::{RegistryConfig, ZeroTtlPolicy};
+pub use error::{ConfigError, DomainError, PatternError};
