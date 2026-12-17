@@ -79,7 +79,6 @@ impl RegistryConfig {
     }
 
     /// Clamps a raw DNS TTL (in seconds) into `[min_ttl, max_ttl]`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn clamp_authoritative_ttl(&self, ttl_secs: u32) -> Duration {
         if ttl_secs == 0 {
             match self.zero_ttl_policy {
