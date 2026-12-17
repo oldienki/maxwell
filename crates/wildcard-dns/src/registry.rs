@@ -1,17 +1,89 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::num::NonZeroU32;
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 use crate::config::RegistryConfig;
 use crate::error::{ConfigError, DomainError, PatternError};
 use crate::index::{AuthoritativeIndex, FallbackBinding, FallbackIndex};
-use crate::matcher::CompiledMatcher;
+use crate::matcher::{CompiledMatcher, PatternIndexKind};
 use crate::normalize::normalize_domain;
 use crate::pattern::{PatternHandle, PatternId};
-use crate::snapshot::{DomainSnapshot, Provenance, SnapshotInit, TagSet};
+use crate::snapshot::{DomainSnapshot, InlineIps, Provenance, SnapshotInit, TagSet};
 use crate::stats::{ClearReport, RegistryStats};
+
+/// Maximum number of live candidates inspected per canonical eviction step.
+///
+/// Exact for tables up to 64 entities and strictly $O(1)$ at large capacities (for example 16,384).
+const CANONICAL_EVICTION_WINDOW: usize = 64;
+
+/// Structured index separating O(1)/O(L) exact/site/subdomain rules from general wildcards.
+#[derive(Default)]
+struct PatternIndex {
+    exact: HashMap<Box<str>, PatternId>,
+    site: HashMap<Box<str>, PatternId>,
+    subdomain: HashMap<Box<str>, PatternId>,
+    wildcards: Vec<PatternHandle>,
+}
+
+impl PatternIndex {
+    fn insert(&mut self, handle: &PatternHandle) {
+        match handle.index_kind() {
+            PatternIndexKind::Exact(target) => {
+                self.exact.insert(target.into(), handle.id());
+            }
+            PatternIndexKind::Site(target) => {
+                self.site.insert(target.into(), handle.id());
+            }
+            PatternIndexKind::Subdomain(target) => {
+                self.subdomain.insert(target.into(), handle.id());
+            }
+            PatternIndexKind::Wildcard => {
+                self.wildcards.push(handle.clone());
+            }
+        }
+    }
+
+    fn compute_tags(&self, normalized_domain: &str) -> TagSet {
+        let mut tags = TagSet::empty();
+
+        if !self.exact.is_empty()
+            && let Some(&id) = self.exact.get(normalized_domain)
+        {
+            tags.push_sorted(id);
+        }
+
+        let check_site = !self.site.is_empty();
+        let check_sub = !self.subdomain.is_empty();
+        if check_site && let Some(&id) = self.site.get(normalized_domain) {
+            tags.push_sorted(id);
+        }
+
+        if check_site || check_sub {
+            for (idx, b) in normalized_domain.bytes().enumerate() {
+                if b == b'.' {
+                    let suffix = &normalized_domain[idx + 1..];
+                    if check_site && let Some(&id) = self.site.get(suffix) {
+                        tags.push_sorted(id);
+                    }
+                    if check_sub && let Some(&id) = self.subdomain.get(suffix) {
+                        tags.push_sorted(id);
+                    }
+                }
+            }
+        }
+
+        for handle in &self.wildcards {
+            if handle.matches_normalized(normalized_domain) {
+                tags.push_sorted(handle.id());
+            }
+        }
+
+        tags
+    }
+}
 
 struct CanonicalEntry {
     snapshot: DomainSnapshot,
@@ -25,10 +97,10 @@ struct RegistryState {
     /// Next unallocated raw `PatternId` (`1..=u32::MAX`, or `0` once exhausted).
     next_pattern_id: u32,
     next_entity_id: u64,
-    /// Active compiled patterns kept sorted ascending by [`PatternId`].
-    patterns: Vec<PatternHandle>,
+    pattern_index: PatternIndex,
     patterns_by_text: HashMap<Box<str>, PatternHandle>,
-    canonical: HashMap<Box<str>, CanonicalEntry>,
+    canonical: HashMap<Arc<str>, CanonicalEntry>,
+    canonical_order: VecDeque<Arc<str>>,
     auth_index: AuthoritativeIndex,
     fallback_index: FallbackIndex,
 }
@@ -39,9 +111,10 @@ impl RegistryState {
             generation: 0,
             next_pattern_id: 1,
             next_entity_id: 1,
-            patterns: Vec::new(),
+            pattern_index: PatternIndex::default(),
             patterns_by_text: HashMap::new(),
             canonical: HashMap::new(),
+            canonical_order: VecDeque::new(),
             auth_index: AuthoritativeIndex::default(),
             fallback_index: FallbackIndex::default(),
         }
@@ -77,16 +150,10 @@ impl RegistryState {
     }
 
     fn compute_tags(&self, normalized_domain: &str) -> TagSet {
-        let mut matched = Vec::new();
-        for handle in &self.patterns {
-            if handle.matches_normalized(normalized_domain) {
-                matched.push(handle.id());
-            }
-        }
-        TagSet::from_sorted(matched)
+        self.pattern_index.compute_tags(normalized_domain)
     }
 
-    fn remove_dropped_fallback_links(&mut self, dropped: Vec<(Box<str>, IpAddr)>) {
+    fn remove_dropped_fallback_links(&mut self, dropped: Vec<(Arc<str>, IpAddr)>) {
         for (domain, ip) in dropped {
             if let Some(entry) = self.canonical.get_mut(&domain) {
                 entry.fallback_ips.retain(|&existing| existing != ip);
@@ -107,23 +174,70 @@ impl RegistryState {
         true
     }
 
-    fn evict_one_canonical(&mut self, now: Instant) {
-        let mut expired_victim: Option<Box<str>> = None;
-        let mut oldest_live: Option<(Box<str>, (Instant, u64))> = None;
+    fn insert_canonical(
+        &mut self,
+        domain: Arc<str>,
+        entry: CanonicalEntry,
+        max_canonical_entities: usize,
+    ) {
+        self.canonical.insert(Arc::clone(&domain), entry);
+        self.canonical_order.push_back(domain);
+        if self.canonical_order.len() > max_canonical_entities.saturating_mul(2).max(128) {
+            self.compact_canonical_order();
+        }
+    }
 
-        for (domain, entry) in &self.canonical {
+    fn compact_canonical_order(&mut self) {
+        let canonical = &self.canonical;
+        self.canonical_order.retain(|d| canonical.contains_key(d));
+    }
+
+    fn evict_one_canonical(&mut self, now: Instant) {
+        let mut live_candidates: Vec<(Arc<str>, (Instant, u64))> =
+            Vec::with_capacity(CANONICAL_EVICTION_WINDOW);
+        let mut expired_victim: Option<Arc<str>> = None;
+
+        while live_candidates.len() < CANONICAL_EVICTION_WINDOW {
+            let Some(domain) = self.canonical_order.pop_front() else {
+                break;
+            };
+            let Some(entry) = self.canonical.get(&domain) else {
+                continue;
+            };
             if entry.snapshot.expires_at() <= now {
-                expired_victim = Some(domain.clone());
+                expired_victim = Some(domain);
                 break;
             }
             let key = (entry.snapshot.last_seen(), entry.snapshot.entity_id());
-            if oldest_live.as_ref().is_none_or(|(_, best)| key < *best) {
-                oldest_live = Some((domain.clone(), key));
-            }
+            live_candidates.push((domain, key));
         }
 
-        if let Some(victim) = expired_victim.or_else(|| oldest_live.map(|(d, _)| d)) {
+        if let Some(victim) = expired_victim {
             self.remove_canonical_and_links(&victim);
+            for (domain, _) in live_candidates {
+                self.canonical_order.push_back(domain);
+            }
+            return;
+        }
+
+        if let Some((best_idx, (victim, _))) = live_candidates
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, key))| *key)
+        {
+            let victim = Arc::clone(victim);
+            self.remove_canonical_and_links(&victim);
+            for (idx, (domain, _)) in live_candidates.into_iter().enumerate() {
+                if idx != best_idx {
+                    self.canonical_order.push_back(domain);
+                }
+            }
+            return;
+        }
+
+        // Defensive fallback if queue was empty despite non-empty map.
+        if let Some(domain) = self.canonical.keys().next().cloned() {
+            self.remove_canonical_and_links(&domain);
         }
     }
 
@@ -147,6 +261,8 @@ impl RegistryState {
 /// Synchronous, thread-safe Deferred Pattern Resolution Registry (DPRR) for DNS domains.
 pub struct WildcardDnsRegistry {
     config: RegistryConfig,
+    atomic_generation: AtomicU64,
+    atomic_watermark: AtomicU32,
     state: RwLock<RegistryState>,
 }
 
@@ -156,8 +272,25 @@ impl WildcardDnsRegistry {
         config.validate()?;
         Ok(Self {
             config,
+            atomic_generation: AtomicU64::new(0),
+            atomic_watermark: AtomicU32::new(0),
             state: RwLock::new(RegistryState::new()),
         })
+    }
+
+    /// Returns `true` if `snapshot` is guaranteed to match zero patterns in the current
+    /// registry generation and watermark, allowing callers to skip rule loops in $O(1)$.
+    ///
+    /// Takes zero locks and performs zero heap allocations. Returns `false` if the snapshot
+    /// has at least one match or is stale (older generation, created before `track_pattern`,
+    /// or synthetic dry-run), in which case callers must evaluate [`PatternHandle::matches`].
+    #[inline]
+    pub fn is_definitely_unmatched(&self, snapshot: &DomainSnapshot) -> bool {
+        let snap_gen = snapshot.generation();
+        snap_gen != 0
+            && snapshot.matched_pattern_ids().is_empty()
+            && snap_gen == self.atomic_generation.load(Ordering::Acquire)
+            && snapshot.tagged_up_to() == self.atomic_watermark.load(Ordering::Acquire)
     }
 
     /// Atomically replaces the active pattern set and increments `generation`.
@@ -178,7 +311,7 @@ impl WildcardDnsRegistry {
         let mut state = self.write_state();
 
         // Validate ID space before mutating state.
-        let mut seen_new = std::collections::HashSet::new();
+        let mut seen_new = HashSet::new();
         for parsed in &parsed_batch {
             if !state.patterns_by_text.contains_key(&parsed.normalized_text) {
                 seen_new.insert(parsed.normalized_text.clone());
@@ -191,7 +324,7 @@ impl WildcardDnsRegistry {
         let next_gen = state.generation + 1;
         let mut new_by_text: HashMap<Box<str>, PatternHandle> =
             HashMap::with_capacity(parsed_batch.len());
-        let mut new_patterns: Vec<PatternHandle> = Vec::with_capacity(parsed_batch.len());
+        let mut new_index = PatternIndex::default();
         let mut result_handles: Vec<PatternHandle> = Vec::with_capacity(parsed_batch.len());
 
         for parsed in parsed_batch {
@@ -206,50 +339,47 @@ impl WildcardDnsRegistry {
             };
             let handle =
                 PatternHandle::new(id, parsed.normalized_text.clone(), parsed.matcher, next_gen);
+            new_index.insert(&handle);
             new_by_text.insert(parsed.normalized_text, handle.clone());
-            new_patterns.push(handle.clone());
             result_handles.push(handle);
         }
 
-        new_patterns.sort_by_key(PatternHandle::id);
-
         state.generation = next_gen;
-        state.patterns = new_patterns;
+        state.pattern_index = new_index;
         state.patterns_by_text = new_by_text;
 
-        let now = Instant::now();
         let watermark = state.current_max_pattern_id();
+        self.atomic_watermark.store(watermark, Ordering::Release);
+        self.atomic_generation.store(next_gen, Ordering::Release);
+
+        let now = Instant::now();
         let mut retagged: HashMap<u64, DomainSnapshot> =
             HashMap::with_capacity(state.canonical.len());
 
         let state_ref = &mut *state;
-        let patterns_ref = &state_ref.patterns;
+        let pattern_index = &state_ref.pattern_index;
         state_ref.canonical.retain(|_, entry| {
             if entry.snapshot.expires_at() <= now {
                 return false;
             }
             let old = &entry.snapshot;
-            let mut matched = Vec::new();
-            for h in patterns_ref {
-                if h.matches_normalized(old.domain()) {
-                    matched.push(h.id());
-                }
-            }
+            let tags = pattern_index.compute_tags(old.domain());
             let new_snap = DomainSnapshot::new(SnapshotInit {
                 entity_id: old.entity_id(),
-                domain: old.domain_boxed(),
-                ips: old.ips_boxed(),
+                domain: old.domain_arc(),
+                ips: old.ips_inline(),
                 expires_at: old.expires_at(),
                 last_seen: old.last_seen(),
                 generation: next_gen,
                 tagged_up_to: watermark,
-                matched_patterns: TagSet::from_sorted(matched),
+                matched_patterns: tags,
             });
             retagged.insert(new_snap.entity_id(), new_snap.clone());
             entry.snapshot = new_snap;
             true
         });
 
+        state.compact_canonical_order();
         state.auth_index.retag_with_map(&retagged, now);
         let dropped_fb = state.fallback_index.retag_with_map(&retagged, now);
         state.remove_dropped_fallback_links(dropped_fb);
@@ -290,14 +420,16 @@ impl WildcardDnsRegistry {
             parsed.matcher,
             current_gen,
         );
-        state.patterns.push(handle.clone());
-        state.patterns.sort_by_key(PatternHandle::id);
+        state.pattern_index.insert(&handle);
         state
             .patterns_by_text
             .insert(parsed.normalized_text, handle.clone());
 
-        let now = Instant::now();
         let watermark = state.current_max_pattern_id();
+        self.atomic_watermark.store(watermark, Ordering::Release);
+        self.atomic_generation.store(current_gen, Ordering::Release);
+
+        let now = Instant::now();
 
         if promoted_from_zero {
             let mut retagged: HashMap<u64, DomainSnapshot> =
@@ -314,8 +446,8 @@ impl WildcardDnsRegistry {
                 };
                 let new_snap = DomainSnapshot::new(SnapshotInit {
                     entity_id: old.entity_id(),
-                    domain: old.domain_boxed(),
-                    ips: old.ips_boxed(),
+                    domain: old.domain_arc(),
+                    ips: old.ips_inline(),
                     expires_at: old.expires_at(),
                     last_seen: old.last_seen(),
                     generation: current_gen,
@@ -326,6 +458,7 @@ impl WildcardDnsRegistry {
                 entry.snapshot = new_snap;
                 true
             });
+            state.compact_canonical_order();
             state.auth_index.retag_with_map(&retagged, now);
             let dropped_fb = state.fallback_index.retag_with_map(&retagged, now);
             state.remove_dropped_fallback_links(dropped_fb);
@@ -341,8 +474,8 @@ impl WildcardDnsRegistry {
                 let old = &entry.snapshot;
                 let new_snap = DomainSnapshot::new(SnapshotInit {
                     entity_id: old.entity_id(),
-                    domain: old.domain_boxed(),
-                    ips: old.ips_boxed(),
+                    domain: old.domain_arc(),
+                    ips: old.ips_inline(),
                     expires_at: old.expires_at(),
                     last_seen: old.last_seen(),
                     generation: current_gen,
@@ -371,6 +504,9 @@ impl WildcardDnsRegistry {
     }
 
     /// Registers an authoritative DNS observation at deterministic timestamp `now`.
+    ///
+    /// Uses Half-TTL read-lock throttling for redundant live renewals when every incoming
+    /// IP is already present and top-ranked in `AuthoritativeIndex`.
     pub fn register_authoritative_at(
         &self,
         domain: &str,
@@ -380,6 +516,7 @@ impl WildcardDnsRegistry {
     ) -> Result<DomainSnapshot, DomainError> {
         let norm = normalize_domain(domain)?;
         let ttl = self.config.clamp_authoritative_ttl(ttl_secs);
+        let half_ttl = ttl / 2;
         let new_expires_at = now + ttl;
 
         let mut unique_incoming = Vec::with_capacity(ips.len().min(self.config.max_ips_per_entity));
@@ -392,7 +529,27 @@ impl WildcardDnsRegistry {
             }
         }
 
+        // Fast read-lock path (Half-TTL throttling for redundant live DNS renewals).
+        {
+            let state = self.read_state();
+            if let Some(snap) = Self::is_authoritative_throttled(
+                &state,
+                norm.as_ref(),
+                &unique_incoming,
+                now,
+                half_ttl,
+            ) {
+                return Ok(snap);
+            }
+        }
+
         let mut state = self.write_state();
+        if let Some(snap) =
+            Self::is_authoritative_throttled(&state, norm.as_ref(), &unique_incoming, now, half_ttl)
+        {
+            return Ok(snap);
+        }
+
         let current_gen = state.generation;
         let watermark = state.current_max_pattern_id();
 
@@ -402,7 +559,7 @@ impl WildcardDnsRegistry {
             .is_some_and(|e| e.snapshot.expires_at() > now);
 
         if existing_live {
-            let (entity_id, expires_at, merged_ips, truncated_ips, tags, fallback_ips) = {
+            let (domain_arc, entity_id, expires_at, merged_ips, truncated_ips, tags, fallback_ips) = {
                 let entry = state
                     .canonical
                     .get(norm.as_ref())
@@ -429,6 +586,7 @@ impl WildcardDnsRegistry {
                 };
 
                 (
+                    old.domain_arc(),
                     old.entity_id(),
                     old.expires_at().max(new_expires_at),
                     merged,
@@ -440,8 +598,8 @@ impl WildcardDnsRegistry {
 
             let new_snap = DomainSnapshot::new(SnapshotInit {
                 entity_id,
-                domain: norm.as_ref().into(),
-                ips: merged_ips.clone().into_boxed_slice(),
+                domain: domain_arc,
+                ips: InlineIps::from_vec(merged_ips.clone()),
                 expires_at,
                 last_seen: now,
                 generation: current_gen,
@@ -491,11 +649,11 @@ impl WildcardDnsRegistry {
 
         let entity_id = state.alloc_entity_id();
         let tags = state.compute_tags(norm.as_ref());
-        let domain_boxed: Box<str> = norm.into_owned().into_boxed_str();
+        let domain_arc: Arc<str> = Arc::from(norm.as_ref());
         let new_snap = DomainSnapshot::new(SnapshotInit {
             entity_id,
-            domain: domain_boxed.clone(),
-            ips: unique_incoming.clone().into_boxed_slice(),
+            domain: Arc::clone(&domain_arc),
+            ips: InlineIps::from_vec(unique_incoming.clone()),
             expires_at: new_expires_at,
             last_seen: now,
             generation: current_gen,
@@ -503,12 +661,13 @@ impl WildcardDnsRegistry {
             matched_patterns: tags,
         });
 
-        state.canonical.insert(
-            domain_boxed,
+        state.insert_canonical(
+            domain_arc,
             CanonicalEntry {
                 snapshot: new_snap.clone(),
                 fallback_ips: Vec::new(),
             },
+            self.config.max_canonical_entities,
         );
 
         for ip in unique_incoming {
@@ -594,8 +753,8 @@ impl WildcardDnsRegistry {
                     };
                     let snap = DomainSnapshot::new(SnapshotInit {
                         entity_id: old.entity_id(),
-                        domain: old.domain_boxed(),
-                        ips: old.ips_boxed(),
+                        domain: old.domain_arc(),
+                        ips: old.ips_inline(),
                         expires_at: old.expires_at().max(fb_expires_at),
                         last_seen: now,
                         generation: current_gen,
@@ -626,23 +785,24 @@ impl WildcardDnsRegistry {
             }
             let entity_id = state.alloc_entity_id();
             let tags = state.compute_tags(norm.as_ref());
-            let domain_boxed: Box<str> = norm.as_ref().into();
+            let domain_arc: Arc<str> = Arc::from(norm.as_ref());
             let new_snap = DomainSnapshot::new(SnapshotInit {
                 entity_id,
-                domain: domain_boxed.clone(),
-                ips: Box::new([]),
+                domain: Arc::clone(&domain_arc),
+                ips: InlineIps::empty(),
                 expires_at: fb_expires_at,
                 last_seen: now,
                 generation: current_gen,
                 tagged_up_to: watermark,
                 matched_patterns: tags,
             });
-            state.canonical.insert(
-                domain_boxed,
+            state.insert_canonical(
+                domain_arc,
                 CanonicalEntry {
                     snapshot: new_snap.clone(),
                     fallback_ips: Vec::new(),
                 },
+                self.config.max_canonical_entities,
             );
             new_snap
         };
@@ -712,11 +872,11 @@ impl WildcardDnsRegistry {
 
         let entity_id = state.alloc_entity_id();
         let tags = state.compute_tags(norm.as_ref());
-        let domain_boxed: Box<str> = norm.into_owned().into_boxed_str();
+        let domain_arc: Arc<str> = Arc::from(norm.as_ref());
         let new_snap = DomainSnapshot::new(SnapshotInit {
             entity_id,
-            domain: domain_boxed.clone(),
-            ips: Box::new([]),
+            domain: Arc::clone(&domain_arc),
+            ips: InlineIps::empty(),
             expires_at: now + self.config.resolve_ttl,
             last_seen: now,
             generation: state.generation,
@@ -724,12 +884,13 @@ impl WildcardDnsRegistry {
             matched_patterns: tags,
         });
 
-        state.canonical.insert(
-            domain_boxed,
+        state.insert_canonical(
+            domain_arc,
             CanonicalEntry {
                 snapshot: new_snap.clone(),
                 fallback_ips: Vec::new(),
             },
+            self.config.max_canonical_entities,
         );
         Some(new_snap)
     }
@@ -776,11 +937,11 @@ impl WildcardDnsRegistry {
     /// Purges expired canonical and secondary entries at deterministic timestamp `now`.
     pub fn prune_expired_at(&self, now: Instant) -> u64 {
         let mut state = self.write_state();
-        let expired_domains: Vec<Box<str>> = state
+        let expired_domains: Vec<Arc<str>> = state
             .canonical
             .iter()
             .filter(|(_, entry)| entry.snapshot.expires_at() <= now)
-            .map(|(domain, _)| domain.clone())
+            .map(|(domain, _)| Arc::clone(domain))
             .collect();
 
         let mut pruned = 0u64;
@@ -790,6 +951,7 @@ impl WildcardDnsRegistry {
             }
         }
 
+        state.compact_canonical_order();
         pruned += state.auth_index.prune_expired(now);
         let (fb_pruned, dropped_fb) = state.fallback_index.prune_expired(now);
         pruned += fb_pruned;
@@ -803,6 +965,7 @@ impl WildcardDnsRegistry {
         let mut state = self.write_state();
         let canonical_cleared = state.canonical.len() as u64;
         state.canonical.clear();
+        state.canonical_order.clear();
         let secondary_cleared = state.auth_index.clear() + state.fallback_index.clear();
         ClearReport {
             canonical_cleared,
@@ -811,15 +974,16 @@ impl WildcardDnsRegistry {
     }
 
     /// Returns the current monotonic pattern generation (`0` before the first pattern is added).
+    #[inline]
     pub fn generation(&self) -> u64 {
-        self.read_state().generation
+        self.atomic_generation.load(Ordering::Acquire)
     }
 
     /// Returns a point-in-time occupancy and generation snapshot.
     pub fn stats(&self) -> RegistryStats {
         let state = self.read_state();
         RegistryStats {
-            pattern_count: state.patterns.len(),
+            pattern_count: state.patterns_by_text.len(),
             canonical_count: state.canonical.len(),
             auth_secondary_count: state.auth_index.len(),
             fallback_secondary_count: state.fallback_index.len(),
@@ -827,12 +991,40 @@ impl WildcardDnsRegistry {
         }
     }
 
+    fn is_authoritative_throttled(
+        state: &RegistryState,
+        norm_domain: &str,
+        unique_incoming: &[IpAddr],
+        now: Instant,
+        half_ttl: Duration,
+    ) -> Option<DomainSnapshot> {
+        let entry = state.canonical.get(norm_domain)?;
+        let snap = &entry.snapshot;
+        if snap.generation() != state.generation
+            || snap.tagged_up_to() != state.current_max_pattern_id()
+            || snap.expires_at() <= now
+            || snap.expires_at().saturating_duration_since(now) <= half_ttl
+        {
+            return None;
+        }
+        let existing_ips = snap.ips();
+        for &ip in unique_incoming {
+            if !existing_ips.contains(&ip) {
+                return None;
+            }
+            if state.auth_index.top_domain(ip, now) != Some(norm_domain) {
+                return None;
+            }
+        }
+        Some(snap.clone())
+    }
+
     fn is_fallback_throttled(
         state: &RegistryState,
         norm_domain: &str,
         ip: IpAddr,
         now: Instant,
-        half_ttl: std::time::Duration,
+        half_ttl: Duration,
     ) -> bool {
         if let Some(top) = state.fallback_index.top(ip)
             && top.snapshot.domain() == norm_domain
@@ -937,7 +1129,6 @@ mod tests {
         let reg = WildcardDnsRegistry::new(RegistryConfig::default()).unwrap();
         let t0 = Instant::now();
 
-        // Register two domains while generation == 0.
         let _s_match = reg
             .register_authoritative_at("a.svc.local", &[v4(1)], 300, t0)
             .unwrap();
@@ -946,7 +1137,6 @@ mod tests {
             .unwrap();
         assert_eq!(reg.generation(), 0);
 
-        // First track_pattern promotes generation 0 -> 1 and upgrades all live gen==0 entries.
         let h1 = reg.track_pattern("*.svc.local").unwrap();
         assert_eq!(reg.generation(), 1);
         assert_eq!(h1.generation(), 1);
@@ -957,9 +1147,9 @@ mod tests {
             1
         );
 
-        // Capture in-flight snapshot of "other.local" before tracking a matching pattern.
         let in_flight = reg.lookup_domain_at("other.local", t0).unwrap();
         assert_eq!(in_flight.generation(), 1);
+        assert!(reg.is_definitely_unmatched(&in_flight));
         assert!(!h1.matches(&in_flight));
 
         // Track new pattern matching "other.local" in the SAME generation=1.
@@ -967,18 +1157,74 @@ mod tests {
         assert_eq!(reg.generation(), 1);
         assert_eq!(h2.generation(), 1);
 
-        // Must NOT produce false negative on in-flight snapshot!
+        // Watermark bumped -> is_definitely_unmatched returns false for in_flight!
+        assert!(!reg.is_definitely_unmatched(&in_flight));
         assert!(h2.matches(&in_flight));
-        // Updated snapshot in registry has the tag baked in and shares Arc with Auth index.
+
         let updated = reg.lookup_domain_at("other.local", t0).unwrap();
         let (auth, _) = reg.lookup_ip_at(v4(2), t0).unwrap();
         assert!(updated.ptr_eq(&auth));
         assert!(updated.matched_pattern_ids().contains(&h2.id()));
         assert!(h2.matches(&updated));
+        assert!(!reg.is_definitely_unmatched(&updated));
 
-        // Duplicate track_pattern returns identical PatternId.
         let h2_dup = reg.track_pattern("OTHER.LOCAL.").unwrap();
         assert_eq!(h2_dup.id(), h2.id());
+    }
+
+    #[test]
+    fn register_authoritative_throttling_and_bypass_conditions() {
+        let reg = WildcardDnsRegistry::new(RegistryConfig::default()).unwrap();
+        let t0 = Instant::now();
+        reg.sync_patterns(["example.com"]).unwrap();
+
+        let s1 = reg
+            .register_authoritative_at("api.example.com", &[v4(1)], 600, t0)
+            .unwrap();
+
+        // Repeated identical answer at t0 + 100s (remaining 500s > half_ttl 300s) -> throttled (same Arc).
+        let s2 = reg
+            .register_authoritative_at(
+                "api.example.com",
+                &[v4(1)],
+                600,
+                t0 + Duration::from_secs(100),
+            )
+            .unwrap();
+        assert!(s1.ptr_eq(&s2));
+
+        // Another domain takes top of v4(1) -> must bypass throttle to re-promote api.example.com.
+        let t110 = t0 + Duration::from_secs(110);
+        reg.register_authoritative_at("other.example.net", &[v4(1)], 600, t110)
+            .unwrap();
+        assert_eq!(
+            reg.lookup_ip_at(v4(1), t110).unwrap().0.domain(),
+            "other.example.net"
+        );
+        let s3 = reg
+            .register_authoritative_at(
+                "api.example.com",
+                &[v4(1)],
+                600,
+                t110 + Duration::from_secs(1),
+            )
+            .unwrap();
+        assert!(!s1.ptr_eq(&s3));
+        assert_eq!(
+            reg.lookup_ip_at(v4(1), t110 + Duration::from_secs(1))
+                .unwrap()
+                .0
+                .domain(),
+            "api.example.com"
+        );
+
+        // Past half-TTL of s3 (expires at t0 + 711s -> at t0 + 420s remaining is 291s <= 300s).
+        let t420 = t0 + Duration::from_secs(420);
+        let s4 = reg
+            .register_authoritative_at("api.example.com", &[v4(1)], 600, t420)
+            .unwrap();
+        assert!(!s3.ptr_eq(&s4));
+        assert_eq!(s4.expires_at(), t420 + Duration::from_secs(600));
     }
 
     #[test]
@@ -993,7 +1239,6 @@ mod tests {
         let reg = WildcardDnsRegistry::new(cfg).unwrap();
         let t0 = Instant::now();
 
-        // Register A record with long TTL (1000s) and a fallback IP.
         let s1 = reg
             .register_authoritative_at("dual.example.com", &[v4(1)], 1_000, t0)
             .unwrap();
@@ -1001,7 +1246,6 @@ mod tests {
             .unwrap();
         assert_eq!(s1.expires_at(), t0 + Duration::from_secs(1_000));
 
-        // Register AAAA record 1s later with shorter TTL (60s) -> merges IPs and keeps 1000s TTL.
         let t1 = t0 + Duration::from_secs(1);
         let s2 = reg
             .register_authoritative_at("dual.example.com", &[v6(1)], 60, t1)
@@ -1010,7 +1254,6 @@ mod tests {
         assert_eq!(s2.ips(), &[v6(1), v4(1)]);
         assert_eq!(s2.expires_at(), t0 + Duration::from_secs(1_000));
 
-        // Both authoritative IPs and fallback IP point to the exact same new Arc.
         let (a_v4, _) = reg.lookup_ip_at(v4(1), t1).unwrap();
         let (a_v6, _) = reg.lookup_ip_at(v6(1), t1).unwrap();
         let (fb, prov) = reg.lookup_ip_at(v4(99), t1).unwrap();
@@ -1019,7 +1262,6 @@ mod tests {
         assert!(s2.ptr_eq(&a_v6));
         assert!(s2.ptr_eq(&fb));
 
-        // 3rd IP truncates oldest (v4(1)) due to max_ips_per_entity=2 and removes its auth link.
         let t2 = t0 + Duration::from_secs(2);
         let s3 = reg
             .register_authoritative_at("dual.example.com", &[v4(2)], 0, t2)
@@ -1028,7 +1270,6 @@ mod tests {
         assert!(reg.lookup_ip_at(v4(1), t2).is_none());
         assert!(reg.lookup_ip_at(v4(2), t2).unwrap().0.ptr_eq(&s3));
 
-        // Empty ips refreshes live entry without dropping existing IPs.
         let t3 = t0 + Duration::from_secs(3);
         let s4 = reg
             .register_authoritative_at("dual.example.com", &[], 2_000, t3)
@@ -1051,7 +1292,6 @@ mod tests {
             .unwrap();
         let first_snap = reg.lookup_ip_at(v4(10), t0).unwrap().0;
 
-        // At t0 + 30s, remaining TTL is 70s > 50s (half_ttl) -> throttled (no write, same Arc).
         let t30 = t0 + Duration::from_secs(30);
         reg.register_fallback_at("cdn.example.com", v4(10), t30)
             .unwrap();
@@ -1059,14 +1299,12 @@ mod tests {
         assert!(first_snap.ptr_eq(&after_throttle));
         assert_eq!(after_throttle.expires_at(), t0 + Duration::from_secs(100));
 
-        // At t0 + 50s, remaining TTL is 50s (NOT > 50s) -> writes and extends TTL.
         let t50 = t0 + Duration::from_secs(50);
         reg.register_fallback_at("cdn.example.com", v4(10), t50)
             .unwrap();
         let after_refresh = reg.lookup_ip_at(v4(10), t50).unwrap().0;
         assert_eq!(after_refresh.expires_at(), t50 + Duration::from_secs(100));
 
-        // Authoritative record on same IP overrides fallback and fallback never overwrites it.
         reg.register_authoritative_at("auth.example.com", &[v4(10)], 300, t50)
             .unwrap();
         reg.register_fallback_at("spoof.example.com", v4(10), t50 + Duration::from_secs(1))
@@ -1077,7 +1315,6 @@ mod tests {
         assert_eq!(prov, Provenance::AuthoritativeMapped);
         assert_eq!(winner.domain(), "auth.example.com");
 
-        // Bounding fallback_ips at max_ips_per_entity=2 evicts oldest fallback IP binding.
         reg.register_fallback_at("bounded.example", v4(21), t50)
             .unwrap();
         reg.register_fallback_at("bounded.example", v4(22), t50 + Duration::from_secs(1))
@@ -1094,6 +1331,30 @@ mod tests {
             reg.lookup_ip_at(v4(23), t52).unwrap().0.domain(),
             "bounded.example"
         );
+    }
+
+    #[test]
+    fn is_definitely_unmatched_handles_fresh_matched_reload_and_dry_run() {
+        let reg = WildcardDnsRegistry::new(RegistryConfig::default()).unwrap();
+        let t0 = Instant::now();
+        reg.sync_patterns(["blocked.example"]).unwrap();
+
+        let miss = reg
+            .register_authoritative_at("clean.example", &[v4(1)], 300, t0)
+            .unwrap();
+        let hit = reg
+            .register_authoritative_at("a.blocked.example", &[v4(2)], 300, t0)
+            .unwrap();
+        let dry = DomainSnapshot::for_dry_run("clean.example").unwrap();
+
+        assert!(reg.is_definitely_unmatched(&miss));
+        assert!(!reg.is_definitely_unmatched(&hit));
+        assert!(!reg.is_definitely_unmatched(&dry));
+
+        // After hot reload, stale snapshot must NOT be skipped.
+        reg.sync_patterns(["blocked.example", "clean.example"])
+            .unwrap();
+        assert!(!reg.is_definitely_unmatched(&miss));
     }
 
     #[test]
@@ -1117,7 +1378,6 @@ mod tests {
             .unwrap();
         assert!(reg.resolve_or_register_at("not..valid", t0).is_none());
 
-        // Inserting 3rd domain evicts oldest ("a.example") and removes both auth and fallback links.
         let t2 = t0 + Duration::from_secs(2);
         let _s3 = reg
             .register_authoritative_at("c.example", &[v4(3)], 300, t2)
@@ -1126,16 +1386,14 @@ mod tests {
         assert!(reg.lookup_domain_at("a.example", t2).is_none());
         assert!(reg.lookup_ip_at(v4(1), t2).is_none());
         assert!(reg.lookup_ip_at(v4(2), t2).is_none());
-        assert!(handles[0].matches(&s1)); // Immutable snapshot still matches after eviction.
+        assert!(handles[0].matches(&s1));
 
-        // Prune after TTL removes all expired entries.
         let pruned = reg.prune_expired_at(t0 + Duration::from_secs(500));
         assert!(pruned >= 2);
         assert_eq!(reg.stats().canonical_count, 0);
         assert_eq!(reg.stats().auth_secondary_count, 0);
         assert_eq!(reg.stats().fallback_secondary_count, 0);
 
-        // clear_entities preserves patterns and generation.
         reg.register_authoritative_at("d.example", &[v4(4)], 300, t0)
             .unwrap();
         let report = reg.clear_entities();

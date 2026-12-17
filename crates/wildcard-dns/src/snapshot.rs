@@ -18,56 +18,135 @@ pub enum Provenance {
     FallbackMapped,
 }
 
+const INLINE_TAG_CAP: usize = 4;
+
 /// Compact sorted set of matched [`PatternId`] values.
 ///
-/// Encapsulated to allow future migration to a bitset without changing public APIs.
+/// Stores up to 4 tags inline inside [`DomainSnapshot`] with zero extra heap allocation
+/// and spills to a sorted `Box<[PatternId]>` when a domain matches more than 4 patterns.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TagSet {
-    ids: Box<[PatternId]>,
+pub(crate) enum TagSet {
+    Inline {
+        len: u8,
+        ids: [PatternId; INLINE_TAG_CAP],
+    },
+    Heap(Box<[PatternId]>),
 }
 
 impl TagSet {
-    pub(crate) fn empty() -> Self {
-        Self { ids: Box::new([]) }
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self::Inline {
+            len: 0,
+            ids: [PatternId::MIN; INLINE_TAG_CAP],
+        }
     }
 
-    pub(crate) fn from_sorted(ids: Vec<PatternId>) -> Self {
-        debug_assert!(ids.windows(2).all(|w| w[0] < w[1]));
-        Self {
-            ids: ids.into_boxed_slice(),
+    /// Inserts `id` in sorted order, deduplicating if already present.
+    pub(crate) fn push_sorted(&mut self, id: PatternId) {
+        match self {
+            Self::Inline { len, ids } => {
+                let n = usize::from(*len);
+                for &existing in &ids[..n] {
+                    if existing == id {
+                        return;
+                    }
+                }
+                if n < INLINE_TAG_CAP {
+                    let mut pos = n;
+                    while pos > 0 && ids[pos - 1] > id {
+                        ids[pos] = ids[pos - 1];
+                        pos -= 1;
+                    }
+                    ids[pos] = id;
+                    *len = (n + 1) as u8;
+                } else {
+                    let mut vec = Vec::with_capacity(INLINE_TAG_CAP + 1);
+                    let mut inserted = false;
+                    for &existing in &ids[..n] {
+                        if !inserted && id < existing {
+                            vec.push(id);
+                            inserted = true;
+                        }
+                        vec.push(existing);
+                    }
+                    if !inserted {
+                        vec.push(id);
+                    }
+                    *self = Self::Heap(vec.into_boxed_slice());
+                }
+            }
+            Self::Heap(slice) => {
+                if let Err(pos) = slice.binary_search(&id) {
+                    let mut next = Vec::with_capacity(slice.len() + 1);
+                    next.extend_from_slice(&slice[..pos]);
+                    next.push(id);
+                    next.extend_from_slice(&slice[pos..]);
+                    *slice = next.into_boxed_slice();
+                }
+            }
         }
     }
 
     #[inline]
     pub(crate) fn contains(&self, id: PatternId) -> bool {
-        self.ids.binary_search(&id).is_ok()
+        match self {
+            Self::Inline { len, ids } => ids[..usize::from(*len)].contains(&id),
+            Self::Heap(slice) => slice.binary_search(&id).is_ok(),
+        }
     }
 
     #[inline]
     pub(crate) fn as_slice(&self) -> &[PatternId] {
-        &self.ids
+        match self {
+            Self::Inline { len, ids } => &ids[..usize::from(*len)],
+            Self::Heap(slice) => slice,
+        }
     }
 
     pub(crate) fn with_inserted(&self, id: PatternId) -> Self {
-        match self.ids.binary_search(&id) {
-            Ok(_) => self.clone(),
-            Err(pos) => {
-                let mut next = Vec::with_capacity(self.ids.len() + 1);
-                next.extend_from_slice(&self.ids[..pos]);
-                next.push(id);
-                next.extend_from_slice(&self.ids[pos..]);
-                Self {
-                    ids: next.into_boxed_slice(),
-                }
-            }
+        let mut next = self.clone();
+        next.push_sorted(id);
+        next
+    }
+}
+
+/// Inline storage for 0 or 1 IP address, spilling to `Box<[IpAddr]>` for 2+ IPs.
+#[derive(Debug, Clone)]
+pub(crate) enum InlineIps {
+    Empty,
+    One([IpAddr; 1]),
+    Heap(Box<[IpAddr]>),
+}
+
+impl InlineIps {
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self::Empty
+    }
+
+    pub(crate) fn from_vec(ips: Vec<IpAddr>) -> Self {
+        match ips.len() {
+            0 => Self::Empty,
+            1 => Self::One([ips[0]]),
+            _ => Self::Heap(ips.into_boxed_slice()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[IpAddr] {
+        match self {
+            Self::Empty => &[],
+            Self::One(one) => one,
+            Self::Heap(many) => many,
         }
     }
 }
 
 struct SnapshotInner {
     entity_id: u64,
-    domain: Box<str>,
-    ips: Box<[IpAddr]>,
+    domain: Arc<str>,
+    ips: InlineIps,
     expires_at: Instant,
     last_seen: Instant,
     generation: u64,
@@ -77,8 +156,8 @@ struct SnapshotInner {
 
 pub(crate) struct SnapshotInit {
     pub(crate) entity_id: u64,
-    pub(crate) domain: Box<str>,
-    pub(crate) ips: Box<[IpAddr]>,
+    pub(crate) domain: Arc<str>,
+    pub(crate) ips: InlineIps,
     pub(crate) expires_at: Instant,
     pub(crate) last_seen: Instant,
     pub(crate) generation: u64,
@@ -118,8 +197,8 @@ impl DomainSnapshot {
         let now = Instant::now();
         Ok(Self::new(SnapshotInit {
             entity_id: 0,
-            domain: norm.into_owned().into_boxed_str(),
-            ips: Box::new([]),
+            domain: Arc::from(norm.as_ref()),
+            ips: InlineIps::empty(),
             expires_at: now,
             last_seen: now,
             generation: 0,
@@ -143,7 +222,7 @@ impl DomainSnapshot {
     /// Returns known authoritative IP addresses for this domain.
     #[inline]
     pub fn ips(&self) -> &[IpAddr] {
-        &self.inner.ips
+        self.inner.ips.as_slice()
     }
 
     /// Returns the monotonic expiration timestamp.
@@ -192,13 +271,13 @@ impl DomainSnapshot {
     }
 
     #[inline]
-    pub(crate) fn ips_boxed(&self) -> Box<[IpAddr]> {
+    pub(crate) fn ips_inline(&self) -> InlineIps {
         self.inner.ips.clone()
     }
 
     #[inline]
-    pub(crate) fn domain_boxed(&self) -> Box<str> {
-        self.inner.domain.clone()
+    pub(crate) fn domain_arc(&self) -> Arc<str> {
+        Arc::clone(&self.inner.domain)
     }
 }
 
@@ -207,7 +286,7 @@ impl fmt::Debug for DomainSnapshot {
         f.debug_struct("DomainSnapshot")
             .field("entity_id", &self.inner.entity_id)
             .field("domain", &self.inner.domain)
-            .field("ips", &self.inner.ips)
+            .field("ips", &self.inner.ips.as_slice())
             .field("expires_at", &self.inner.expires_at)
             .field("last_seen", &self.inner.last_seen)
             .field("generation", &self.inner.generation)
@@ -219,6 +298,7 @@ impl fmt::Debug for DomainSnapshot {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
     use std::num::NonZeroU32;
 
     use super::*;
@@ -228,18 +308,45 @@ mod tests {
     }
 
     #[test]
-    fn tag_set_inserts_in_sorted_order_and_deduplicates() {
-        let tags = TagSet::empty()
-            .with_inserted(pid(5))
-            .with_inserted(pid(2))
-            .with_inserted(pid(9))
-            .with_inserted(pid(5));
+    fn tag_set_stays_inline_up_to_four_and_spills_to_heap_sorted() {
+        let mut tags = TagSet::empty();
+        tags.push_sorted(pid(5));
+        tags.push_sorted(pid(2));
+        tags.push_sorted(pid(9));
+        tags.push_sorted(pid(5)); // duplicate
+        tags.push_sorted(pid(1));
+        assert!(matches!(tags, TagSet::Inline { len: 4, .. }));
+        assert_eq!(tags.as_slice(), &[pid(1), pid(2), pid(5), pid(9)]);
 
-        assert_eq!(tags.as_slice(), &[pid(2), pid(5), pid(9)]);
-        assert!(tags.contains(pid(2)));
-        assert!(tags.contains(pid(5)));
-        assert!(tags.contains(pid(9)));
-        assert!(!tags.contains(pid(4)));
+        // 5th distinct tag spills cleanly to Heap in sorted order.
+        let spilled = tags.with_inserted(pid(4)).with_inserted(pid(12));
+        assert!(matches!(spilled, TagSet::Heap(_)));
+        assert_eq!(
+            spilled.as_slice(),
+            &[pid(1), pid(2), pid(4), pid(5), pid(9), pid(12)]
+        );
+        for v in [1, 2, 4, 5, 9, 12] {
+            assert!(spilled.contains(pid(v)));
+        }
+        assert!(!spilled.contains(pid(7)));
+    }
+
+    #[test]
+    fn inline_ips_handles_zero_one_and_many() {
+        let ip1 = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2));
+
+        let empty = InlineIps::from_vec(vec![]);
+        assert!(matches!(empty, InlineIps::Empty));
+        assert!(empty.as_slice().is_empty());
+
+        let one = InlineIps::from_vec(vec![ip1]);
+        assert!(matches!(one, InlineIps::One(_)));
+        assert_eq!(one.as_slice(), &[ip1]);
+
+        let many = InlineIps::from_vec(vec![ip1, ip2]);
+        assert!(matches!(many, InlineIps::Heap(_)));
+        assert_eq!(many.as_slice(), &[ip1, ip2]);
     }
 
     #[test]

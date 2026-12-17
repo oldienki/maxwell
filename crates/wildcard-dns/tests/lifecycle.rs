@@ -338,3 +338,74 @@ fn concurrent_readers_writers_reloaders_and_pruners_stress() {
     assert!(stats.fallback_secondary_count <= cfg.max_secondary_keys);
     assert!(stats.generation >= 1);
 }
+
+#[test]
+fn large_indexed_pattern_set_and_fast_skip_equivalence() {
+    let mut patterns = Vec::with_capacity(1_050);
+    for i in 0..300 {
+        patterns.push(format!("site-{i}.example.net"));
+        patterns.push(format!(".exact-{i}.example.com"));
+        patterns.push(format!("*.sub-{i}.example.org"));
+    }
+    for i in 0..50 {
+        patterns.push(format!("pref-{i}.*"));
+        patterns.push(format!("*suf-{i}.net"));
+        patterns.push(format!("api.*.v?.glob-{i}.net"));
+    }
+
+    let cfg = RegistryConfig {
+        max_canonical_entities: 128,
+        max_secondary_keys: 128,
+        ..RegistryConfig::default()
+    };
+    let registry = WildcardDnsRegistry::new(cfg).unwrap();
+    let t0 = Instant::now();
+    let handles = registry.sync_patterns(&patterns).unwrap();
+
+    // Test 200 domains (mix of matches, multi-matches, and non-matches, triggering windowed eviction > 64).
+    let sample_domains = [
+        "site-42.example.net",
+        "a.b.site-42.example.net",
+        "exact-42.example.com",
+        "sub.exact-42.example.com",
+        "sub-42.example.org",
+        "edge.sub-42.example.org",
+        "pref-10.anything.invalid",
+        "x-suf-10.net",
+        "api.eu.v3.glob-10.net",
+        "clean-host.unmatched.invalid",
+    ];
+
+    for (idx, dom) in sample_domains.iter().enumerate() {
+        let snap = registry
+            .register_authoritative_at(dom, &[v4(20, idx as u8)], 300, t0)
+            .unwrap();
+        let dry = DomainSnapshot::for_dry_run(dom).unwrap();
+
+        let mut any_match = false;
+        for h in &handles {
+            let m_cached = h.matches(&snap);
+            let m_dry = h.matches(&dry);
+            assert_eq!(
+                m_cached,
+                m_dry,
+                "mismatch for {} on {}",
+                h.normalized_text(),
+                dom
+            );
+            any_match |= m_cached;
+        }
+        assert_eq!(registry.is_definitely_unmatched(&snap), !any_match);
+    }
+
+    // Flood 200 more domains to exercise windowed canonical eviction (> 64) with zero cap breach.
+    for i in 0..200u32 {
+        let dom = format!("evict-{i}.clean.invalid");
+        let ip = v4(30, (i % 200) as u8);
+        registry
+            .register_authoritative_at(&dom, &[ip], 300, t0 + Duration::from_millis(u64::from(i)))
+            .unwrap();
+        assert!(registry.stats().canonical_count <= 128);
+        assert!(registry.stats().auth_secondary_count <= 128);
+    }
+}

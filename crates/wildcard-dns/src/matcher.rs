@@ -20,6 +20,15 @@ pub(crate) enum CompiledMatcher {
     Glob(Box<str>),
 }
 
+/// Classification used by `PatternIndex` to route exact/site/subdomain patterns to O(1)/O(L) maps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PatternIndexKind<'a> {
+    Exact(&'a str),
+    Site(&'a str),
+    Subdomain(&'a str),
+    Wildcard,
+}
+
 /// Result of parsing and canonicalizing a pattern string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedPattern {
@@ -150,6 +159,20 @@ impl CompiledMatcher {
             normalized_text: boxed.clone(),
             matcher: CompiledMatcher::Glob(boxed),
         })
+    }
+
+    /// Classifies this matcher for structured indexing in `PatternIndex`.
+    #[inline]
+    pub(crate) fn index_kind(&self) -> PatternIndexKind<'_> {
+        match self {
+            CompiledMatcher::Exact(target) => PatternIndexKind::Exact(target),
+            CompiledMatcher::Site(target) => PatternIndexKind::Site(target),
+            CompiledMatcher::Subdomain(target) => PatternIndexKind::Subdomain(target),
+            CompiledMatcher::MatchAll
+            | CompiledMatcher::Prefix(_)
+            | CompiledMatcher::Suffix(_)
+            | CompiledMatcher::Glob(_) => PatternIndexKind::Wildcard,
+        }
     }
 
     /// Evaluates the matcher against an already-normalized ASCII domain name.

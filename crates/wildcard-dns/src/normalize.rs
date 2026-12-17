@@ -5,7 +5,36 @@ use crate::error::DomainError;
 pub(crate) const MAX_DOMAIN_LEN: usize = 253;
 const MAX_LABEL_LEN: usize = 63;
 
-/// Validates and normalizes an ASCII FQDN.
+const CLASS_INVALID: u8 = 0;
+const CLASS_LOWER_OR_NUM: u8 = 1;
+const CLASS_UPPER: u8 = 2;
+const CLASS_HYPHEN: u8 = 3;
+const CLASS_DOT: u8 = 4;
+
+const DOMAIN_CHAR_CLASS: [u8; 256] = build_domain_lut();
+
+const fn build_domain_lut() -> [u8; 256] {
+    let mut table = [CLASS_INVALID; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        table[i] = if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' {
+            CLASS_LOWER_OR_NUM
+        } else if b.is_ascii_uppercase() {
+            CLASS_UPPER
+        } else if b == b'-' {
+            CLASS_HYPHEN
+        } else if b == b'.' {
+            CLASS_DOT
+        } else {
+            CLASS_INVALID
+        };
+        i += 1;
+    }
+    table
+}
+
+/// Validates and normalizes an ASCII FQDN in a single pass.
 ///
 /// Strips at most one trailing dot and lowercases ASCII uppercase bytes.
 /// Returns `Cow::Borrowed` with zero heap allocation when `raw` is already normalized.
@@ -15,40 +44,61 @@ pub(crate) fn normalize_domain(raw: &str) -> Result<Cow<'_, str>, DomainError> {
     }
 
     let trimmed = raw.strip_suffix('.').unwrap_or(raw);
-    if trimmed.is_empty() {
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
         return Err(DomainError::Empty);
     }
-
-    let bytes = trimmed.as_bytes();
     if bytes.len() > MAX_DOMAIN_LEN {
         return Err(DomainError::TooLong);
     }
-    if bytes[0] == b'.' || bytes[bytes.len() - 1] == b'.' {
-        return Err(DomainError::EmptyLabel);
-    }
-    if bytes.array_windows::<2>().any(|w| *w == *b"..") {
-        return Err(DomainError::EmptyLabel);
+
+    let mut label_len = 0usize;
+    let mut prev_byte = 0u8;
+    let mut has_upper = false;
+
+    for &b in bytes {
+        match DOMAIN_CHAR_CLASS[usize::from(b)] {
+            CLASS_LOWER_OR_NUM => {
+                label_len += 1;
+                if label_len > MAX_LABEL_LEN {
+                    return Err(DomainError::LabelTooLong);
+                }
+            }
+            CLASS_UPPER => {
+                has_upper = true;
+                label_len += 1;
+                if label_len > MAX_LABEL_LEN {
+                    return Err(DomainError::LabelTooLong);
+                }
+            }
+            CLASS_HYPHEN => {
+                if label_len == 0 {
+                    return Err(DomainError::InvalidHyphen);
+                }
+                label_len += 1;
+                if label_len > MAX_LABEL_LEN {
+                    return Err(DomainError::LabelTooLong);
+                }
+            }
+            CLASS_DOT => {
+                if label_len == 0 {
+                    return Err(DomainError::EmptyLabel);
+                }
+                if prev_byte == b'-' {
+                    return Err(DomainError::InvalidHyphen);
+                }
+                label_len = 0;
+            }
+            _ => return Err(DomainError::InvalidCharacter),
+        }
+        prev_byte = b;
     }
 
-    let mut has_upper = false;
-    for label in trimmed.split('.') {
-        let lb = label.as_bytes();
-        if lb.is_empty() {
-            return Err(DomainError::EmptyLabel);
-        }
-        if lb.len() > MAX_LABEL_LEN {
-            return Err(DomainError::LabelTooLong);
-        }
-        if lb[0] == b'-' || lb[lb.len() - 1] == b'-' {
-            return Err(DomainError::InvalidHyphen);
-        }
-        for &b in lb {
-            if b.is_ascii_uppercase() {
-                has_upper = true;
-            } else if !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
-                return Err(DomainError::InvalidCharacter);
-            }
-        }
+    if label_len == 0 {
+        return Err(DomainError::EmptyLabel);
+    }
+    if prev_byte == b'-' {
+        return Err(DomainError::InvalidHyphen);
     }
 
     if has_upper {
@@ -83,6 +133,7 @@ mod tests {
                 .as_ref(),
             "_443._https.xn--bcher-kva.example"
         );
+        assert_eq!(normalize_domain("a-b.c-d").unwrap().as_ref(), "a-b.c-d");
 
         let max_label = "a".repeat(63);
         assert_eq!(normalize_domain(&max_label).unwrap().as_ref(), max_label);
@@ -101,7 +152,6 @@ mod tests {
             Ok(Cow::Borrowed(_))
         ));
 
-        // Trailing dot does not count toward the 253-byte normalized limit.
         let max_with_dot = format!("{max_domain}.");
         assert_eq!(max_with_dot.len(), 254);
         assert!(matches!(
@@ -130,6 +180,10 @@ mod tests {
         );
         assert_eq!(
             normalize_domain("a-.example.com"),
+            Err(DomainError::InvalidHyphen)
+        );
+        assert_eq!(
+            normalize_domain("example.com-"),
             Err(DomainError::InvalidHyphen)
         );
         assert_eq!(

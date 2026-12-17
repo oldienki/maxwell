@@ -451,6 +451,18 @@ fn run_profile(profile: Profile, threads: usize, iters: usize) {
     );
 
     print_stat(
+        "register_authoritative (throttled)",
+        measure_batched(samples, batch_med, |_| {
+            let _ = black_box(registry.register_authoritative_at(
+                &domains[0],
+                &[auth_ip_1],
+                600,
+                t_throttle,
+            ));
+        }),
+    );
+
+    print_stat(
         "register_authoritative (live renewal)",
         measure_batched(100, 20, |i| {
             let dom = &domains[i % domains.len()];
@@ -498,9 +510,30 @@ fn run_profile(profile: Profile, threads: usize, iters: usize) {
     println!(
         "\nMixed DPI workload (65% lookup_ip+rules, 20% lookup_domain+rules, 10% fallback, 5% auth DNS):"
     );
-    run_mixed_sim(&registry, &domains, &rule_slice, profile, 1, iters);
+    run_mixed_sim(&registry, &domains, &rule_slice, profile, 1, iters, false);
     if threads > 1 {
-        run_mixed_sim(&registry, &domains, &rule_slice, profile, threads, iters);
+        run_mixed_sim(
+            &registry,
+            &domains,
+            &rule_slice,
+            profile,
+            threads,
+            iters,
+            false,
+        );
+    }
+    println!("Mixed DPI workload with fast-skip (`is_definitely_unmatched`):");
+    run_mixed_sim(&registry, &domains, &rule_slice, profile, 1, iters, true);
+    if threads > 1 {
+        run_mixed_sim(
+            &registry,
+            &domains,
+            &rule_slice,
+            profile,
+            threads,
+            iters,
+            true,
+        );
     }
 }
 
@@ -511,6 +544,7 @@ fn run_mixed_sim(
     profile: Profile,
     thread_count: usize,
     total_events: usize,
+    use_fast_skip: bool,
 ) {
     let per_thread = (total_events / thread_count).max(1_000);
     let domains = Arc::new(domains.to_vec());
@@ -539,7 +573,9 @@ fn run_mixed_sim(
                     } else {
                         ipv4_from_idx(rng.next_usize(profile.fallback_ips), 100)
                     };
-                    if let Some((snap, _)) = reg.lookup_ip(ip) {
+                    if let Some((snap, _)) = reg.lookup_ip(ip)
+                        && !(use_fast_skip && reg.is_definitely_unmatched(&snap))
+                    {
                         for h in rls.iter() {
                             if h.matches(&snap) {
                                 matched_count += 1;
@@ -548,7 +584,9 @@ fn run_mixed_sim(
                     }
                 } else if roll < 85 {
                     let dom = &doms[rng.next_usize(doms.len())];
-                    if let Some(snap) = reg.resolve_or_register(dom) {
+                    if let Some(snap) = reg.resolve_or_register(dom)
+                        && !(use_fast_skip && reg.is_definitely_unmatched(&snap))
+                    {
                         for h in rls.iter() {
                             if h.matches(&snap) {
                                 matched_count += 1;

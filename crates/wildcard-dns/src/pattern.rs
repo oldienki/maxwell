@@ -2,7 +2,7 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use crate::matcher::CompiledMatcher;
+use crate::matcher::{CompiledMatcher, PatternIndexKind};
 use crate::snapshot::DomainSnapshot;
 
 /// Compact interned identifier for a registered pattern (`>= 1`).
@@ -10,6 +10,9 @@ use crate::snapshot::DomainSnapshot;
 pub struct PatternId(NonZeroU32);
 
 impl PatternId {
+    /// Minimum valid `PatternId` (`1`), used as sentinel padding in inline tag arrays.
+    pub(crate) const MIN: Self = Self(NonZeroU32::MIN);
+
     /// Creates a `PatternId` from a raw non-zero `u32`.
     #[inline]
     pub(crate) fn from_non_zero(id: NonZeroU32) -> Self {
@@ -97,6 +100,12 @@ impl PatternHandle {
     pub(crate) fn matches_normalized(&self, normalized_domain: &str) -> bool {
         self.inner.matcher.matches_raw(normalized_domain)
     }
+
+    /// Returns the index classification of this pattern for structured pre-tagging.
+    #[inline]
+    pub(crate) fn index_kind(&self) -> PatternIndexKind<'_> {
+        self.inner.matcher.index_kind()
+    }
 }
 
 impl fmt::Debug for PatternHandle {
@@ -114,7 +123,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::snapshot::{SnapshotInit, TagSet};
+    use crate::snapshot::{InlineIps, SnapshotInit, TagSet};
 
     fn make_handle(id: u32, pat: &str, generation: u64) -> PatternHandle {
         let parsed = CompiledMatcher::parse(pat).unwrap();
@@ -134,13 +143,13 @@ mod tests {
 
         let snap = DomainSnapshot::new(SnapshotInit {
             entity_id: 10,
-            domain: "api.example.com".into(),
-            ips: Box::new([]),
+            domain: Arc::from("api.example.com"),
+            ips: InlineIps::empty(),
             expires_at: now + Duration::from_secs(60),
             last_seen: now,
             generation: 2,
             tagged_up_to: 2,
-            matched_patterns: TagSet::from_sorted(vec![h1.id()]),
+            matched_patterns: TagSet::empty().with_inserted(h1.id()),
         });
 
         assert!(h1.matches(&snap));
@@ -156,8 +165,8 @@ mod tests {
         // Snapshot from gen 2 with tagged_up_to = 3 (before pattern id=5 was tracked).
         let snap_gen2 = DomainSnapshot::new(SnapshotInit {
             entity_id: 10,
-            domain: "api.example.com".into(),
-            ips: Box::new([]),
+            domain: Arc::from("api.example.com"),
+            ips: InlineIps::empty(),
             expires_at: now + Duration::from_secs(60),
             last_seen: now,
             generation: 2,
