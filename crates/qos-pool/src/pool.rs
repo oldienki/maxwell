@@ -1,9 +1,10 @@
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nlink_tc::{HtbClassSpec, TcError, TcMonitor, TcSocket};
+use nlink_tc::{HtbClassSpec, HtbObservedClass, TcError, TcMonitor, TcSocket};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -179,6 +180,60 @@ where
 
         desired_inners.sort_by_key(|(depth, spec)| (*depth, spec.class_id));
 
+        let desired_parents: HashMap<u16, Option<u16>> = desired_inners
+            .iter()
+            .map(|(_, s)| (s.class_id, s.parent_class_id))
+            .chain(
+                desired_leaves
+                    .iter()
+                    .map(|s| (s.class_id, s.parent_class_id)),
+            )
+            .collect();
+
+        // 1. Dump full observed hierarchy BEFORE upserting so orphans and reparent-drifted classes
+        //    (plus their in-range descendants) are deleted bottom-up prior to recreation.
+        let observed = match self.socket.dump_htb_classes_with_parent(ifindex).await {
+            Ok(list) => list,
+            Err(e) if e.is_no_device() => {
+                self.mark_iface_down(ifindex);
+                return Ok(repairs);
+            }
+            Err(e) if e.is_missing_object() => Vec::new(),
+            Err(e) => return Err(e),
+        };
+
+        let cleanup = filter_scoped_cleanup_order(
+            &observed,
+            &desired_parents,
+            self.cfg.min_class,
+            self.cfg.max_class,
+        );
+
+        if !cleanup.is_empty() {
+            match self
+                .socket
+                .delete_htb_classes_batch(ifindex, &cleanup)
+                .await
+            {
+                Ok(()) => {
+                    repairs += cleanup.len() as u64;
+                }
+                Err(e) if e.is_no_device() => {
+                    self.mark_iface_down(ifindex);
+                    return Ok(repairs);
+                }
+                Err(e) if e.is_missing_object() => {}
+                Err(TcError::Kernel { code: 16, .. }) => {
+                    tracing::warn!(
+                        ifindex,
+                        "reconcile cleanup encountered EBUSY (external unmanaged child class?)"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // 2. Restore inner parents top-down (`depth` ascending), then leaves.
         for (_, spec) in &desired_inners {
             match self.socket.upsert_htb_parent_class(ifindex, *spec).await {
                 Ok(()) => {}
@@ -201,43 +256,6 @@ where
             }
         }
 
-        let kernel_classes = match self.socket.dump_htb_classes(ifindex).await {
-            Ok(list) => list,
-            Err(e) if e.is_not_found() => {
-                self.mark_iface_down(ifindex);
-                return Ok(repairs);
-            }
-            Err(e) => return Err(e),
-        };
-
-        let desired_ids: HashSet<u16> = desired_inners
-            .iter()
-            .map(|(_, s)| s.class_id)
-            .chain(desired_leaves.iter().map(|s| s.class_id))
-            .collect();
-        let orphans = filter_scoped_orphans(
-            &kernel_classes,
-            &desired_ids,
-            self.cfg.min_class,
-            self.cfg.max_class,
-        );
-
-        if !orphans.is_empty() {
-            match self
-                .socket
-                .delete_htb_classes_batch(ifindex, &orphans)
-                .await
-            {
-                Ok(()) => {
-                    repairs += orphans.len() as u64;
-                }
-                Err(e) if e.is_not_found() => {
-                    self.mark_iface_down(ifindex);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
         if repairs > 0 {
             self.metrics
                 .reconcile_repairs
@@ -252,17 +270,73 @@ where
     }
 }
 
-pub(crate) fn filter_scoped_orphans(
-    kernel_classes: &[u16],
-    desired_ids: &HashSet<u16>,
+/// Computes the bottom-up deletion order for kernel HTB classes inside `min_class..=max_class`
+/// that are either orphaned (absent from `desired`) or reparent-drifted (`observed.parent != desired.parent`),
+/// including all in-range observed descendants of such classes.
+/// Classes outside `min_class..=max_class` are never touched.
+pub(crate) fn filter_scoped_cleanup_order(
+    observed: &[HtbObservedClass],
+    desired: &HashMap<u16, Option<u16>>,
     min_class: u16,
     max_class: u16,
 ) -> Vec<u16> {
-    kernel_classes
+    let parent_of: HashMap<u16, Option<u16>> = observed
         .iter()
-        .copied()
-        .filter(|cid| (min_class..=max_class).contains(cid) && !desired_ids.contains(cid))
-        .collect()
+        .map(|c| (c.class_id, c.parent_class_id))
+        .collect();
+
+    let mut to_delete: HashSet<u16> = HashSet::new();
+    for c in observed {
+        if !(min_class..=max_class).contains(&c.class_id) {
+            continue;
+        }
+        let needs_delete = match desired.get(&c.class_id) {
+            None => true,
+            Some(&desired_parent) => c.parent_class_id != desired_parent,
+        };
+        if needs_delete {
+            to_delete.insert(c.class_id);
+        }
+    }
+
+    // Propagate deletion to in-range descendants whose parent is scheduled for deletion.
+    loop {
+        let mut added = false;
+        for c in observed {
+            if !(min_class..=max_class).contains(&c.class_id) || to_delete.contains(&c.class_id) {
+                continue;
+            }
+            if c.parent_class_id.is_some_and(|p| to_delete.contains(&p)) {
+                to_delete.insert(c.class_id);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    // Compute observed depth safely (guarding against synthetic cycles) and sort deepest-first.
+    let mut ordered: Vec<(usize, u16)> = to_delete
+        .into_iter()
+        .map(|cid| {
+            let mut depth = 0usize;
+            let mut cur = cid;
+            let mut visited = HashSet::new();
+            visited.insert(cur);
+            while let Some(Some(parent)) = parent_of.get(&cur).copied() {
+                if !visited.insert(parent) {
+                    break;
+                }
+                depth += 1;
+                cur = parent;
+            }
+            (depth, cid)
+        })
+        .collect();
+
+    ordered.sort_by_key(|&(depth, cid)| (Reverse(depth), cid));
+    ordered.into_iter().map(|(_, cid)| cid).collect()
 }
 
 struct NodeProvisionOp<K> {
@@ -512,6 +586,7 @@ where
         }
 
         let mut roots_ensured: HashSet<u32> = HashSet::new();
+        let mut needs_reconcile: HashSet<u32> = HashSet::new();
 
         // 2. Provision inner ancestors strictly top-down (already sorted by depth ascending).
         for op in &inner_ops {
@@ -528,8 +603,12 @@ where
                                 self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
                             guard.ifaces.mark_root_installed(target.ifindex);
                         }
-                        Err(e) if e.is_not_found() => {
+                        Err(e) if e.is_no_device() => {
                             self.inner.mark_iface_down(target.ifindex);
+                            continue;
+                        }
+                        Err(e) if e.is_missing_object() => {
+                            needs_reconcile.insert(target.ifindex);
                             continue;
                         }
                         Err(e) => {
@@ -554,8 +633,11 @@ where
                     .await
                 {
                     Ok(()) => {}
-                    Err(e) if e.is_not_found() => {
+                    Err(e) if e.is_no_device() => {
                         self.inner.mark_iface_down(target.ifindex);
+                    }
+                    Err(e) if e.is_missing_object() => {
+                        needs_reconcile.insert(target.ifindex);
                     }
                     Err(e) => {
                         rollback();
@@ -580,8 +662,12 @@ where
                                 self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
                             guard.ifaces.mark_root_installed(target.ifindex);
                         }
-                        Err(e) if e.is_not_found() => {
+                        Err(e) if e.is_no_device() => {
                             self.inner.mark_iface_down(target.ifindex);
+                            continue;
+                        }
+                        Err(e) if e.is_missing_object() => {
+                            needs_reconcile.insert(target.ifindex);
                             continue;
                         }
                         Err(e) => {
@@ -606,14 +692,26 @@ where
                     .await
                 {
                     Ok(()) => {}
-                    Err(e) if e.is_not_found() => {
+                    Err(e) if e.is_no_device() => {
                         self.inner.mark_iface_down(target.ifindex);
+                    }
+                    Err(e) if e.is_missing_object() => {
+                        needs_reconcile.insert(target.ifindex);
                     }
                     Err(e) => {
                         rollback();
                         return Err(PoolError::Netlink(e));
                     }
                 }
+            }
+        }
+
+        // If an UP interface returned ENOENT (externally removed root qdisc or parent class),
+        // run a single locked reconciliation pass to rebuild the hierarchy cleanly.
+        for ifindex in needs_reconcile {
+            if let Err(e) = self.inner.reconcile_interface_locked(ifindex).await {
+                rollback();
+                return Err(PoolError::Netlink(e));
             }
         }
 
@@ -873,10 +971,50 @@ mod tests {
     }
 
     #[test]
-    fn filter_scoped_orphans_preserves_static_classes_outside_range() {
-        let kernel = [10, 50, 100, 101, 105, 20000];
-        let desired: HashSet<u16> = [100, 105].into_iter().collect();
-        let orphans = filter_scoped_orphans(&kernel, &desired, 100, 500);
-        assert_eq!(orphans, vec![101]);
+    fn filter_scoped_cleanup_order_handles_orphans_reparent_drift_static_and_cycles() {
+        let obs = |class_id: u16, parent_class_id: Option<u16>| HtbObservedClass {
+            class_id,
+            parent_class_id,
+        };
+
+        // 1. Happy path: orphan subtree (102 under 101) deleted bottom-up; static 50 & 20000 untouched
+        let observed = vec![
+            obs(50, None),
+            obs(100, None),
+            obs(101, None),
+            obs(102, Some(101)),
+            obs(105, Some(100)),
+            obs(20_000, None),
+        ];
+        let desired: HashMap<u16, Option<u16>> =
+            [(100, None), (105, Some(100))].into_iter().collect();
+        assert_eq!(
+            filter_scoped_cleanup_order(&observed, &desired, 100, 500),
+            vec![102, 101]
+        );
+
+        // 2. Edge case: reparent drift on 110 causes both its in-range child 111 and 110 to delete bottom-up,
+        //    while external static child 600 outside 100..=500 is never touched
+        let drifted = vec![
+            obs(100, None),
+            obs(110, None),
+            obs(111, Some(110)),
+            obs(600, Some(110)),
+        ];
+        let desired_drifted: HashMap<u16, Option<u16>> =
+            [(100, None), (110, Some(100)), (111, Some(110))]
+                .into_iter()
+                .collect();
+        assert_eq!(
+            filter_scoped_cleanup_order(&drifted, &desired_drifted, 100, 500),
+            vec![111, 110]
+        );
+
+        // 3. Negative/defensive edge case: synthetic parent cycle terminates cleanly
+        let cyclic = vec![obs(120, Some(121)), obs(121, Some(120))];
+        let empty: HashMap<u16, Option<u16>> = HashMap::new();
+        let cleaned = filter_scoped_cleanup_order(&cyclic, &empty, 100, 500);
+        assert_eq!(cleaned.len(), 2);
+        assert!(cleaned.contains(&120) && cleaned.contains(&121));
     }
 }
