@@ -2,8 +2,10 @@ use std::net::IpAddr;
 use std::process::Command;
 use std::time::Duration;
 
-use nlink_tc::{HtbClassSpec, TcSocket};
-use qos_pool::{PoolConfig, PoolError, Qos, QosPool, WanId};
+use nlink_tc::{HtbClassSpec, HtbObservedClass, TcSocket};
+use qos_pool::{
+    DirChain, HierarchicalQos, PoolConfig, PoolError, Qos, QosPool, RateTier, ScopeId, WanId,
+};
 use tokio::time::{Instant, sleep};
 
 struct DummyIface(&'static str);
@@ -50,6 +52,12 @@ impl Drop for DummyIface {
 async fn sorted_classes(sock: &TcSocket, ifindex: u32) -> Vec<u16> {
     let mut classes = sock.dump_htb_classes(ifindex).await.unwrap();
     classes.sort_unstable();
+    classes
+}
+
+async fn sorted_observed(sock: &TcSocket, ifindex: u32) -> Vec<HtbObservedClass> {
+    let mut classes = sock.dump_htb_classes_with_parent(ifindex).await.unwrap();
+    classes.sort_by_key(|c| c.class_id);
     classes
 }
 
@@ -499,6 +507,511 @@ async fn monitor_self_heals_qdisc_delete_and_link_flap() {
         || async {
             sock.has_htb_root(wan0_idx).await.unwrap_or(false)
                 && sorted_classes(&sock, wan0_idx).await == vec![cid]
+        },
+    )
+    .await;
+
+    drop(tok);
+    pool.shutdown().await;
+}
+
+#[tokio::test]
+async fn hierarchical_asymmetric_download_upload_single_class_id() {
+    let _lan = DummyIface::create("dummy-lan");
+    let _wan0 = DummyIface::create("dummy-wan0");
+
+    let sock = TcSocket::connect().unwrap();
+    let lan_idx = sock
+        .get_link_by_name("dummy-lan")
+        .await
+        .unwrap()
+        .unwrap()
+        .ifindex;
+    let wan0_idx = sock
+        .get_link_by_name("dummy-wan0")
+        .await
+        .unwrap()
+        .unwrap()
+        .ifindex;
+
+    let cfg = PoolConfig {
+        lan_iface: "dummy-lan".into(),
+        default_wans: vec![WanId::from("dummy-wan0")],
+        min_class: 100,
+        max_class: 120,
+        gc_interval: Duration::from_secs(60),
+        idle_grace: Duration::from_secs(60),
+        reconcile_interval: Duration::from_secs(60),
+        ..PoolConfig::default()
+    };
+    let pool: QosPool = QosPool::start(cfg).await.unwrap();
+
+    let kid: IpAddr = "10.0.0.15".parse().unwrap();
+    let lan_streaming = RateTier {
+        scope: ScopeId(1),
+        client: None,
+        ceil_kbps: 30_000,
+        burst_kb: None,
+    };
+    let kid_streaming_dl = RateTier {
+        scope: ScopeId(2),
+        client: Some(kid),
+        ceil_kbps: 10_000,
+        burst_kb: None,
+    };
+    let kid_streaming_ul = RateTier {
+        scope: ScopeId(2),
+        client: Some(kid),
+        ceil_kbps: 2_000,
+        burst_kb: None,
+    };
+
+    // Depth-2 on Download (LAN Streaming -> Kid Streaming), Depth-1 Flat on Upload (WAN)
+    let tok_kid = pool
+        .allocate_hierarchical(
+            HierarchicalQos {
+                download: DirChain::Hierarchical {
+                    parents: vec![lan_streaming.clone()],
+                    leaf: Some(kid_streaming_dl),
+                },
+                upload: DirChain::Flat(kid_streaming_ul),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Depth-2 on Download (shared default sibling under LAN Streaming), Unlimited on Upload
+    let tok_dad = pool
+        .allocate_hierarchical(
+            HierarchicalQos {
+                download: DirChain::Hierarchical {
+                    parents: vec![lan_streaming],
+                    leaf: None,
+                },
+                upload: DirChain::Unlimited,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_ne!(tok_kid.class_id(), tok_dad.class_id());
+
+    let lan_obs = sorted_observed(&sock, lan_idx).await;
+    let wan_obs = sorted_observed(&sock, wan0_idx).await;
+
+    // On LAN: 100 is inner parent (parent=None); tok_kid (101) and tok_dad (102) are sibling leaves under 100
+    assert_eq!(
+        lan_obs,
+        vec![
+            HtbObservedClass {
+                class_id: 100,
+                parent_class_id: None,
+            },
+            HtbObservedClass {
+                class_id: tok_kid.class_id(),
+                parent_class_id: Some(100),
+            },
+            HtbObservedClass {
+                class_id: tok_dad.class_id(),
+                parent_class_id: Some(100),
+            },
+        ]
+    );
+
+    // On WAN: only tok_kid exists as a root-level flat leaf (parent=None); tok_dad is Unlimited
+    assert_eq!(
+        wan_obs,
+        vec![HtbObservedClass {
+            class_id: tok_kid.class_id(),
+            parent_class_id: None,
+        }]
+    );
+
+    // Verify `tc class show` reports parent 1:64 (100) for child leaf on dummy-lan
+    let tc_out = Command::new("tc")
+        .args(["class", "show", "dev", "dummy-lan"])
+        .output()
+        .expect("iproute2 `tc` must be installed");
+    assert!(tc_out.status.success());
+    let tc_stdout = String::from_utf8_lossy(&tc_out.stdout);
+    assert!(
+        tc_stdout.contains("parent 1:64"),
+        "expected child leaf attached to parent 1:64 (100) in tc output: {tc_stdout}"
+    );
+
+    drop(tok_kid);
+    drop(tok_dad);
+    pool.shutdown().await;
+}
+
+#[tokio::test]
+async fn hierarchical_shared_parent_arrival_order_and_gc() {
+    let _lan = DummyIface::create("dummy-lan");
+    let _wan0 = DummyIface::create("dummy-wan0");
+
+    let sock = TcSocket::connect().unwrap();
+    let lan_idx = sock
+        .get_link_by_name("dummy-lan")
+        .await
+        .unwrap()
+        .unwrap()
+        .ifindex;
+
+    let cfg = PoolConfig {
+        lan_iface: "dummy-lan".into(),
+        default_wans: vec![WanId::from("dummy-wan0")],
+        min_class: 100,
+        max_class: 120,
+        gc_interval: Duration::from_millis(80),
+        idle_grace: Duration::from_millis(200),
+        reconcile_interval: Duration::from_secs(60),
+        ..PoolConfig::default()
+    };
+    let pool: QosPool = QosPool::start(cfg).await.unwrap();
+
+    let kid: IpAddr = "10.0.0.22".parse().unwrap();
+    let shared_parent = RateTier {
+        scope: ScopeId(10),
+        client: None,
+        ceil_kbps: 25_000,
+        burst_kb: None,
+    };
+
+    // Reverse arrival order: default leaf (Dad) arrives first, then dedicated leaf (Kid)
+    let tok_dad = pool
+        .allocate_hierarchical(
+            HierarchicalQos {
+                download: DirChain::Hierarchical {
+                    parents: vec![shared_parent.clone()],
+                    leaf: None,
+                },
+                upload: DirChain::Unlimited,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let tok_kid = pool
+        .allocate_hierarchical(
+            HierarchicalQos {
+                download: DirChain::Hierarchical {
+                    parents: vec![shared_parent],
+                    leaf: Some(RateTier {
+                        scope: ScopeId(11),
+                        client: Some(kid),
+                        ceil_kbps: 8_000,
+                        burst_kb: None,
+                    }),
+                },
+                upload: DirChain::Unlimited,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let obs = sorted_observed(&sock, lan_idx).await;
+    assert_eq!(obs.len(), 3);
+    let parent_id = obs
+        .iter()
+        .find(|c| c.parent_class_id.is_none())
+        .unwrap()
+        .class_id;
+    assert_eq!(
+        obs.iter()
+            .filter(|c| c.parent_class_id == Some(parent_id))
+            .count(),
+        2
+    );
+
+    // Drop Dad first; GC removes Dad's leaf while keeping parent + Kid alive (zero EBUSY)
+    drop(tok_dad);
+    wait_until(
+        Duration::from_secs(3),
+        "GC removes Dad's leaf while keeping shared parent and Kid's leaf",
+        || async {
+            let cur = sorted_observed(&sock, lan_idx).await;
+            cur.len() == 2
+                && cur.iter().any(|c| c.class_id == parent_id)
+                && cur.iter().any(|c| {
+                    c.class_id == tok_kid.class_id() && c.parent_class_id == Some(parent_id)
+                })
+        },
+    )
+    .await;
+
+    // Drop Kid; GC removes Kid's leaf first, then the now-empty parent after its idle_grace
+    drop(tok_kid);
+    wait_until(
+        Duration::from_secs(3),
+        "GC removes remaining leaf then inner parent cleanly",
+        || async {
+            let m = pool.metrics();
+            m.active_classes == 0
+                && m.idle_classes == 0
+                && sorted_observed(&sock, lan_idx).await.is_empty()
+        },
+    )
+    .await;
+
+    pool.shutdown().await;
+}
+
+#[tokio::test]
+async fn hierarchical_eviction_reparent_and_role_switch() {
+    let _lan = DummyIface::create("dummy-lan");
+
+    let sock = TcSocket::connect().unwrap();
+    let lan_idx = sock
+        .get_link_by_name("dummy-lan")
+        .await
+        .unwrap()
+        .unwrap()
+        .ifindex;
+
+    // Tight 2-slot pool: 100 and 101
+    let cfg = PoolConfig {
+        lan_iface: "dummy-lan".into(),
+        default_wans: Vec::new(),
+        min_class: 100,
+        max_class: 101,
+        gc_interval: Duration::from_secs(60),
+        idle_grace: Duration::from_secs(60),
+        reconcile_interval: Duration::from_secs(60),
+        ..PoolConfig::default()
+    };
+    let pool: QosPool = QosPool::start(cfg).await.unwrap();
+
+    // Fill both slots with 100 (inner parent) + 101 (child leaf under 100)
+    let tok_hier = pool
+        .allocate_hierarchical(
+            HierarchicalQos {
+                download: DirChain::Hierarchical {
+                    parents: vec![RateTier {
+                        scope: ScopeId(1),
+                        client: None,
+                        ceil_kbps: 20_000,
+                        burst_kb: None,
+                    }],
+                    leaf: None,
+                },
+                upload: DirChain::Unlimited,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok_hier.class_id(), 101);
+    assert_eq!(
+        sorted_observed(&sock, lan_idx).await,
+        vec![
+            HtbObservedClass {
+                class_id: 100,
+                parent_class_id: None,
+            },
+            HtbObservedClass {
+                class_id: 101,
+                parent_class_id: Some(100),
+            },
+        ]
+    );
+
+    // Drop hierarchical leaf -> 101 is idle (100 still has child_slots == 1)
+    drop(tok_hier);
+
+    // Allocate a root-level Flat leaf: must evict 101 (formerly child of 100), delete it,
+    // and recreate 101 directly under root 1: (parent=None) without kernel reparent error.
+    let tok_flat = pool
+        .allocate_hierarchical(
+            HierarchicalQos {
+                download: DirChain::Flat(RateTier {
+                    scope: ScopeId(2),
+                    client: None,
+                    ceil_kbps: 5_000,
+                    burst_kb: None,
+                }),
+                upload: DirChain::Unlimited,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok_flat.class_id(), 101);
+
+    // Now 100 has child_slots == 0 (idle inner). Allocate another Flat leaf: must evict 100
+    // (formerly inner class) and recreate 100 as a root-level leaf with fq_codel.
+    let tok_flat2 = pool
+        .allocate_hierarchical(
+            HierarchicalQos {
+                download: DirChain::Flat(RateTier {
+                    scope: ScopeId(3),
+                    client: None,
+                    ceil_kbps: 7_000,
+                    burst_kb: None,
+                }),
+                upload: DirChain::Unlimited,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok_flat2.class_id(), 100);
+    assert_eq!(pool.metrics().evictions, 2);
+
+    assert_eq!(
+        sorted_observed(&sock, lan_idx).await,
+        vec![
+            HtbObservedClass {
+                class_id: 100,
+                parent_class_id: None,
+            },
+            HtbObservedClass {
+                class_id: 101,
+                parent_class_id: None,
+            },
+        ]
+    );
+
+    drop(tok_flat);
+    drop(tok_flat2);
+    pool.shutdown().await;
+}
+
+#[tokio::test]
+async fn hierarchical_reconcile_repairs_parent_drift_and_preserves_static() {
+    let _lan = DummyIface::create("dummy-lan");
+
+    let sock = TcSocket::connect().unwrap();
+    let lan_idx = sock
+        .get_link_by_name("dummy-lan")
+        .await
+        .unwrap()
+        .unwrap()
+        .ifindex;
+
+    let cfg = PoolConfig {
+        lan_iface: "dummy-lan".into(),
+        default_wans: Vec::new(),
+        min_class: 100,
+        max_class: 200,
+        gc_interval: Duration::from_secs(60),
+        idle_grace: Duration::from_secs(60),
+        reconcile_interval: Duration::from_millis(120),
+        ..PoolConfig::default()
+    };
+    let pool: QosPool = QosPool::start(cfg).await.unwrap();
+
+    // Create external static classes outside 100..=200 + an in-range orphan subtree (150 -> 151)
+    sock.upsert_htb_class(
+        lan_idx,
+        HtbClassSpec {
+            class_id: 50,
+            parent_class_id: None,
+            rate_kbps: 1_000,
+            ceil_kbps: 1_000,
+            burst_kb: None,
+            mtu: 1500,
+        },
+    )
+    .await
+    .unwrap();
+    sock.upsert_htb_parent_class(
+        lan_idx,
+        HtbClassSpec {
+            class_id: 150,
+            parent_class_id: None,
+            rate_kbps: 10_000,
+            ceil_kbps: 10_000,
+            burst_kb: None,
+            mtu: 1500,
+        },
+    )
+    .await
+    .unwrap();
+    sock.upsert_htb_class(
+        lan_idx,
+        HtbClassSpec {
+            class_id: 151,
+            parent_class_id: Some(150),
+            rate_kbps: 100,
+            ceil_kbps: 5_000,
+            burst_kb: None,
+            mtu: 1500,
+        },
+    )
+    .await
+    .unwrap();
+
+    let tok = pool
+        .allocate_hierarchical(
+            HierarchicalQos {
+                download: DirChain::Hierarchical {
+                    parents: vec![RateTier {
+                        scope: ScopeId(1),
+                        client: None,
+                        ceil_kbps: 30_000,
+                        burst_kb: None,
+                    }],
+                    leaf: None,
+                },
+                upload: DirChain::Unlimited,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok.class_id(), 101);
+
+    // Periodic reconciliation deletes orphan subtree (151 then 150) while keeping 50, 100 -> 101
+    wait_until(
+        Duration::from_secs(3),
+        "reconcile deletes orphan subtree 150/151 and keeps static 50 and managed 100->101",
+        || async {
+            sorted_observed(&sock, lan_idx).await
+                == vec![
+                    HtbObservedClass {
+                        class_id: 50,
+                        parent_class_id: None,
+                    },
+                    HtbObservedClass {
+                        class_id: 100,
+                        parent_class_id: None,
+                    },
+                    HtbObservedClass {
+                        class_id: 101,
+                        parent_class_id: Some(100),
+                    },
+                ]
+        },
+    )
+    .await;
+
+    // External qdisc deletion wipes everything; worker must restore 100 (inner) -> 101 (leaf)
+    let st = Command::new("tc")
+        .args(["qdisc", "del", "dev", "dummy-lan", "root"])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    wait_until(
+        Duration::from_secs(3),
+        "worker restores full HTB hierarchy 100->101 after qdisc delete",
+        || async {
+            sock.has_htb_root(lan_idx).await.unwrap_or(false)
+                && sorted_observed(&sock, lan_idx).await
+                    == vec![
+                        HtbObservedClass {
+                            class_id: 100,
+                            parent_class_id: None,
+                        },
+                        HtbObservedClass {
+                            class_id: 101,
+                            parent_class_id: Some(100),
+                        },
+                    ]
         },
     )
     .await;
