@@ -38,7 +38,51 @@ impl TcError {
         }
     }
 
+    pub fn is_no_device(&self) -> bool {
+        matches!(self, Self::Kernel { code, .. } if *code == libc::ENODEV)
+    }
+
+    pub fn is_missing_object(&self) -> bool {
+        matches!(self, Self::Kernel { code, .. } if *code == libc::ENOENT)
+    }
+
     pub fn is_not_found(&self) -> bool {
-        matches!(self, Self::Kernel { code, .. } if *code == libc::ENOENT || *code == libc::ENODEV)
+        self.is_no_device() || self.is_missing_object()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_no_device_and_missing_object_while_preserving_is_not_found() {
+        let nodev = TcError::from_errno(-libc::ENODEV);
+        assert!(nodev.is_no_device());
+        assert!(!nodev.is_missing_object());
+        assert!(nodev.is_not_found());
+
+        let noent = TcError::from_errno(-libc::ENOENT);
+        assert!(!noent.is_no_device());
+        assert!(noent.is_missing_object());
+        assert!(noent.is_not_found());
+
+        let pos_nodev = TcError::from_errno(libc::ENODEV);
+        assert!(pos_nodev.is_no_device());
+        assert!(pos_nodev.is_not_found());
+
+        let pos_noent = TcError::from_errno(libc::ENOENT);
+        assert!(pos_noent.is_missing_object());
+        assert!(pos_noent.is_not_found());
+
+        for other in [
+            TcError::from_errno(-libc::EBUSY),
+            TcError::Overrun,
+            TcError::InvalidRate,
+        ] {
+            assert!(!other.is_no_device());
+            assert!(!other.is_missing_object());
+            assert!(!other.is_not_found());
+        }
     }
 }
