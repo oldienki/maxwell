@@ -7,4 +7,7 @@ mod worker;
 
 pub use error::PoolError;
 pub use pool::{QosPool, QosToken};
-pub use types::{ClassId, ClientKey, PoolConfig, PoolMetrics, Qos, WanId};
+pub use types::{
+    ClassId, ClientKey, DirChain, HierarchicalQos, PoolConfig, PoolMetrics, Qos, RateTier, ScopeId,
+    WanId,
+};

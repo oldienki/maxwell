@@ -28,10 +28,18 @@ pub(crate) struct MetricsCounters {
 }
 
 impl MetricsCounters {
-    pub(crate) fn snapshot(&self, active_classes: usize, idle_classes: usize) -> PoolMetrics {
+    pub(crate) fn snapshot(
+        &self,
+        active_classes: usize,
+        idle_classes: usize,
+        active_inner_classes: usize,
+        idle_inner_classes: usize,
+    ) -> PoolMetrics {
         PoolMetrics {
             active_classes,
             idle_classes,
+            active_inner_classes,
+            idle_inner_classes,
             allocated_total: self.allocated_total.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
             reconcile_runs: self.reconcile_runs.load(Ordering::Relaxed),
@@ -506,7 +514,7 @@ where
             let guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.alloc.counts()
         };
-        self.inner.metrics.snapshot(active, idle)
+        self.inner.metrics.snapshot(active, idle, 0, 0)
     }
 
     /// Stops and joins the background worker while leaving kernel HTB qdiscs and classes intact.

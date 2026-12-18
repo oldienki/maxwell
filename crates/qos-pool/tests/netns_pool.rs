@@ -88,6 +88,7 @@ async fn allocation_dedup_mtu_rate_change_reuse_and_gc() {
         gc_interval: Duration::from_millis(80),
         idle_grace: Duration::from_millis(250),
         reconcile_interval: Duration::from_secs(30),
+        ..PoolConfig::default()
     };
     let pool = QosPool::start(cfg).await.expect("QosPool::start");
 
@@ -224,6 +225,7 @@ async fn emergency_eviction_stale_wan_cleanup_and_exhausted() {
         gc_interval: Duration::from_secs(60),
         idle_grace: Duration::from_secs(60),
         reconcile_interval: Duration::from_secs(60),
+        ..PoolConfig::default()
     };
     let pool: QosPool = QosPool::start(cfg).await.unwrap();
 
@@ -330,6 +332,7 @@ async fn default_wans_failover_preserves_static_and_explicit_classes() {
         gc_interval: Duration::from_secs(60),
         idle_grace: Duration::from_secs(60),
         reconcile_interval: Duration::from_millis(120),
+        ..PoolConfig::default()
     };
     let pool: QosPool = QosPool::start(cfg).await.unwrap();
 
@@ -438,6 +441,7 @@ async fn monitor_self_heals_qdisc_delete_and_link_flap() {
         gc_interval: Duration::from_secs(60),
         idle_grace: Duration::from_secs(60),
         reconcile_interval: Duration::from_secs(60),
+        ..PoolConfig::default()
     };
     let pool: QosPool = QosPool::start(cfg).await.unwrap();
 

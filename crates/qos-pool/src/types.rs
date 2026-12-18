@@ -99,6 +99,132 @@ impl ClassId {
     }
 }
 
+/// Logical rule or bucket scope identifier.
+/// Separates distinct policies sharing the same rate (e.g., Streaming 20M vs Games 20M).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
+pub struct ScopeId(pub u64);
+
+impl ScopeId {
+    /// Default anonymous scope used by flat `allocate` and rate-only sharing.
+    pub const ANONYMOUS: Self = Self(0);
+}
+
+/// A single bandwidth-limiting tier for one traffic direction (Download or Upload).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RateTier<K = ClientKey> {
+    /// Logical rule or policy scope identifier.
+    pub scope: ScopeId,
+    /// `None` for a LAN-wide shared pool; `Some(k)` for per-client isolation.
+    pub client: Option<K>,
+    /// Maximum rate (`ceil`) in kbps (strictly `> 0`).
+    pub ceil_kbps: u32,
+    /// Optional explicit burst/cburst in KiB (`None` recommended for child tiers).
+    pub burst_kb: Option<u32>,
+}
+
+impl<K> RateTier<K> {
+    pub fn validate(&self) -> Result<(), PoolError> {
+        if self.ceil_kbps == 0 {
+            return Err(PoolError::InvalidRate);
+        }
+        Ok(())
+    }
+}
+
+/// Compile-time-safe HTB chain description for a single traffic direction.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum DirChain<K = ClientKey> {
+    /// Unlimited in this direction (falls back to `default 1:ffff`).
+    #[default]
+    Unlimited,
+    /// Single flat leaf directly under `root 1:` (zero `Inner` classes).
+    Flat(RateTier<K>),
+    /// One or more `Inner` parents (outermost to innermost) plus a terminal leaf:
+    /// - `leaf: Some(t)` attaches a dedicated child leaf under `parents.last()`.
+    /// - `leaf: None` attaches a shared default leaf under `parents.last()` inheriting its ceil.
+    Hierarchical {
+        parents: Vec<RateTier<K>>,
+        leaf: Option<RateTier<K>>,
+    },
+}
+
+impl<K> DirChain<K> {
+    pub fn is_unlimited(&self) -> bool {
+        matches!(self, Self::Unlimited)
+    }
+
+    /// Actual HTB depth created in the Linux kernel (`0` = unlimited, `1` = flat leaf,
+    /// `parents.len() + 1` = hierarchical inner chain plus terminal leaf).
+    pub fn kernel_depth(&self) -> usize {
+        match self {
+            Self::Unlimited => 0,
+            Self::Flat(_) => 1,
+            Self::Hierarchical { parents, .. } => parents.len() + 1,
+        }
+    }
+
+    pub fn validate(&self, max_depth: u8) -> Result<(), PoolError> {
+        match self {
+            Self::Unlimited => Ok(()),
+            Self::Flat(tier) => {
+                if max_depth < 1 {
+                    return Err(PoolError::InvalidHierarchy("max_depth must be >= 1"));
+                }
+                tier.validate()
+            }
+            Self::Hierarchical { parents, leaf } => {
+                if parents.is_empty() {
+                    return Err(PoolError::InvalidHierarchy(
+                        "hierarchical chain must specify at least one parent",
+                    ));
+                }
+                if self.kernel_depth() > usize::from(max_depth) {
+                    return Err(PoolError::InvalidHierarchy(
+                        "hierarchical chain exceeds configured max_depth",
+                    ));
+                }
+                for parent in parents {
+                    parent.validate()?;
+                }
+                if let Some(leaf_tier) = leaf {
+                    leaf_tier.validate()?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Asymmetric hierarchical shaping plan across Download (LAN) and Upload (WAN).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HierarchicalQos<K = ClientKey> {
+    /// Download shaping chain (egress on `lan_iface`).
+    pub download: DirChain<K>,
+    /// Upload shaping chain (egress on WAN interfaces).
+    pub upload: DirChain<K>,
+}
+
+impl<K> Default for HierarchicalQos<K> {
+    fn default() -> Self {
+        Self {
+            download: DirChain::Unlimited,
+            upload: DirChain::Unlimited,
+        }
+    }
+}
+
+impl<K> HierarchicalQos<K> {
+    pub fn is_unlimited(&self) -> bool {
+        self.download.is_unlimited() && self.upload.is_unlimited()
+    }
+
+    pub fn validate(&self, max_depth: u8) -> Result<(), PoolError> {
+        self.download.validate(max_depth)?;
+        self.upload.validate(max_depth)?;
+        Ok(())
+    }
+}
+
 /// Pool configuration including the managed `ClassId` sub-range (`min_class..=max_class`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolConfig {
@@ -110,6 +236,12 @@ pub struct PoolConfig {
     pub min_class: u16,
     /// Inclusive upper bound of the managed `ClassId` range (`<= ClassId::MAX`).
     pub max_class: u16,
+    /// Maximum kernel HTB depth (`1..=8`, matching Linux `TC_HTB_MAXDEPTH`; default: `3`).
+    pub max_depth: u8,
+    /// Upper bound on guaranteed `rate_kbps` for nested `Inner` children (default: `1_000`).
+    pub inner_child_base_rate_kbps: u32,
+    /// Upper bound on guaranteed `rate_kbps` for `Leaf` children (default: `100`).
+    pub leaf_child_base_rate_kbps: u32,
     /// Background garbage collection interval (e.g., `2s`).
     pub gc_interval: Duration,
     /// Grace period to retain an idle (`refcount == 0`) class before kernel removal (e.g., `20s`).
@@ -125,6 +257,9 @@ impl Default for PoolConfig {
             default_wans: Vec::new(),
             min_class: 1,
             max_class: 0x3FFF,
+            max_depth: 3,
+            inner_child_base_rate_kbps: 1_000,
+            leaf_child_base_rate_kbps: 100,
             gc_interval: Duration::from_secs(2),
             idle_grace: Duration::from_secs(20),
             reconcile_interval: Duration::from_secs(30),
@@ -133,6 +268,26 @@ impl Default for PoolConfig {
 }
 
 impl PoolConfig {
+    /// Linux `sch_htb` hard depth cap (`TC_HTB_MAXDEPTH`).
+    pub const MAX_HTB_DEPTH: u8 = 8;
+
+    /// Computes guaranteed child `rate_kbps` under a parent so `sum(child.rate) <= parent.ceil`
+    /// for up to 16 simultaneous children while avoiding small-quantum `dmesg` warnings on typical links.
+    pub fn child_rate_kbps(
+        &self,
+        parent_rate_kbps: u32,
+        eff_ceil_kbps: u32,
+        is_inner: bool,
+    ) -> u32 {
+        let base_cap = if is_inner {
+            self.inner_child_base_rate_kbps
+        } else {
+            self.leaf_child_base_rate_kbps
+        };
+        let fair_floor = (parent_rate_kbps / 16).max(1);
+        fair_floor.min(base_cap).min(eff_ceil_kbps).max(1)
+    }
+
     pub fn validate(&self) -> Result<(), PoolError> {
         if self.lan_iface.trim().is_empty() {
             return Err(PoolError::InvalidConfig("lan_iface must not be empty"));
@@ -145,6 +300,19 @@ impl PoolConfig {
         }
         if self.min_class > self.max_class {
             return Err(PoolError::InvalidConfig("min_class must be <= max_class"));
+        }
+        if !(1..=Self::MAX_HTB_DEPTH).contains(&self.max_depth) {
+            return Err(PoolError::InvalidConfig("max_depth must be in 1..=8"));
+        }
+        if self.inner_child_base_rate_kbps == 0 {
+            return Err(PoolError::InvalidConfig(
+                "inner_child_base_rate_kbps must be >= 1",
+            ));
+        }
+        if self.leaf_child_base_rate_kbps == 0 {
+            return Err(PoolError::InvalidConfig(
+                "leaf_child_base_rate_kbps must be >= 1",
+            ));
         }
         if self.gc_interval.is_zero() {
             return Err(PoolError::InvalidConfig("gc_interval must be > 0"));
@@ -164,6 +332,8 @@ impl PoolConfig {
 pub struct PoolMetrics {
     pub active_classes: usize,
     pub idle_classes: usize,
+    pub active_inner_classes: usize,
+    pub idle_inner_classes: usize,
     pub allocated_total: u64,
     pub evictions: u64,
     pub reconcile_runs: u64,
@@ -276,10 +446,129 @@ mod tests {
                 reconcile_interval: Duration::ZERO,
                 ..PoolConfig::default()
             },
+            PoolConfig {
+                max_depth: 0,
+                ..PoolConfig::default()
+            },
+            PoolConfig {
+                max_depth: 9,
+                ..PoolConfig::default()
+            },
+            PoolConfig {
+                inner_child_base_rate_kbps: 0,
+                ..PoolConfig::default()
+            },
+            PoolConfig {
+                leaf_child_base_rate_kbps: 0,
+                ..PoolConfig::default()
+            },
         ];
 
         for cfg in bad_cases {
             assert!(matches!(cfg.validate(), Err(PoolError::InvalidConfig(_))));
         }
+    }
+
+    #[test]
+    fn dir_chain_and_hierarchical_qos_validation_triad() {
+        let tier = |scope: u64, ceil: u32| RateTier::<IpAddr> {
+            scope: ScopeId(scope),
+            client: None,
+            ceil_kbps: ceil,
+            burst_kb: None,
+        };
+
+        // Happy path: Unlimited, Flat, 2-level (default & dedicated), 3-level
+        let unlim = HierarchicalQos::<IpAddr>::default();
+        assert!(unlim.is_unlimited());
+        assert_eq!(unlim.download.kernel_depth(), 0);
+        assert!(unlim.validate(3).is_ok());
+
+        let flat = DirChain::Flat(tier(1, 5_000));
+        assert_eq!(flat.kernel_depth(), 1);
+        assert!(flat.validate(1).is_ok());
+
+        let two_level_default = DirChain::Hierarchical {
+            parents: vec![tier(1, 30_000)],
+            leaf: None,
+        };
+        assert_eq!(two_level_default.kernel_depth(), 2);
+        assert!(two_level_default.validate(3).is_ok());
+
+        let three_level = DirChain::Hierarchical {
+            parents: vec![tier(1, 100_000), tier(2, 20_000)],
+            leaf: Some(tier(3, 5_000)),
+        };
+        assert_eq!(three_level.kernel_depth(), 3);
+        assert!(three_level.validate(3).is_ok());
+
+        // Edge cases: max_depth = 1 rejects 1-parent hierarchical; max_depth = 8 allows 7 parents, rejects 8
+        assert!(matches!(
+            two_level_default.validate(1),
+            Err(PoolError::InvalidHierarchy(_))
+        ));
+        let depth_8 = DirChain::Hierarchical {
+            parents: (1..=7).map(|i| tier(i, 10_000)).collect(),
+            leaf: None,
+        };
+        assert_eq!(depth_8.kernel_depth(), 8);
+        assert!(depth_8.validate(8).is_ok());
+
+        let depth_9 = DirChain::Hierarchical {
+            parents: (1..=8).map(|i| tier(i, 10_000)).collect(),
+            leaf: None,
+        };
+        assert_eq!(depth_9.kernel_depth(), 9);
+        assert!(matches!(
+            depth_9.validate(8),
+            Err(PoolError::InvalidHierarchy(_))
+        ));
+
+        // Negative cases: empty parents, zero ceil in flat/parent/leaf
+        let empty_parents = DirChain::<IpAddr>::Hierarchical {
+            parents: Vec::new(),
+            leaf: Some(tier(1, 5_000)),
+        };
+        assert!(matches!(
+            empty_parents.validate(3),
+            Err(PoolError::InvalidHierarchy(_))
+        ));
+        assert!(matches!(
+            DirChain::Flat(tier(1, 0)).validate(3),
+            Err(PoolError::InvalidRate)
+        ));
+        assert!(matches!(
+            DirChain::Hierarchical {
+                parents: vec![tier(1, 0)],
+                leaf: None,
+            }
+            .validate(3),
+            Err(PoolError::InvalidRate)
+        ));
+        assert!(matches!(
+            DirChain::Hierarchical {
+                parents: vec![tier(1, 10_000)],
+                leaf: Some(tier(2, 0)),
+            }
+            .validate(3),
+            Err(PoolError::InvalidRate)
+        ));
+    }
+
+    #[test]
+    fn child_rate_kbps_bounds_and_slow_links() {
+        let cfg = PoolConfig::default();
+
+        // Standard home rates: 100 kbps leaf (quantum 1250 B >= 1000 B), 1000 kbps depth-1 inner
+        assert_eq!(cfg.child_rate_kbps(30_000, 10_000, false), 100);
+        assert_eq!(cfg.child_rate_kbps(100_000, 20_000, true), 1_000);
+        // Depth-2 leaf under 1_000 kbps inner: 1000 / 16 = 62 kbps (16 children <= 1000)
+        assert_eq!(cfg.child_rate_kbps(1_000, 5_000, false), 62);
+        // Slow parent (800 kbps): 800 / 16 = 50 kbps
+        assert_eq!(cfg.child_rate_kbps(800, 500, false), 50);
+        // Child ceil smaller than base rate clamps to child ceil
+        assert_eq!(cfg.child_rate_kbps(30_000, 40, false), 40);
+        // Tiny parent never returns 0
+        assert_eq!(cfg.child_rate_kbps(10, 10, false), 1);
     }
 }

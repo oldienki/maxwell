@@ -10,6 +10,9 @@ pub enum PoolError {
     #[error("invalid bandwidth rate: kbps must be > 0 when specified")]
     InvalidRate,
 
+    #[error("invalid hierarchy specification: {0}")]
+    InvalidHierarchy(&'static str),
+
     #[error("qos-pool exhausted: all configured ClassId slots are active")]
     Exhausted,
 
@@ -39,6 +42,11 @@ mod tests {
                 .contains("bad range")
         );
         assert!(PoolError::InvalidRate.to_string().contains("> 0"));
+        assert!(
+            PoolError::InvalidHierarchy("depth exceeded")
+                .to_string()
+                .contains("depth exceeded")
+        );
         assert!(PoolError::Exhausted.to_string().contains("exhausted"));
         assert!(PoolError::Shutdown.to_string().contains("shut down"));
     }

@@ -293,6 +293,7 @@ mod tests {
             gc_interval: Duration::from_millis(50),
             idle_grace: Duration::from_secs(5),
             reconcile_interval: Duration::from_secs(30),
+            ..PoolConfig::default()
         };
         let pool = QosPool::<IpAddr>::start(valid)
             .await
