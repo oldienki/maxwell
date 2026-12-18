@@ -57,18 +57,23 @@ pub(crate) async fn run_gc_pass<K>(inner: &Arc<QosPoolInner<K>>, now: Instant)
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
 {
+    let _op_guard = inner.netlink_op_lock.lock().await;
+
     let by_ifindex: HashMap<u32, Vec<u16>> = {
         let mut guard = inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let expired = guard.alloc.collect_expired(now, inner.cfg.idle_grace);
         if expired.is_empty() {
             return;
         }
+        // `collect_expired` returns nodes sorted deepest-first (`depth` descending),
+        // so per-interface deletion batches naturally remove children before parents.
         let mut map: HashMap<u32, Vec<u16>> = HashMap::new();
         for item in &expired {
-            for target in guard
-                .ifaces
-                .target_ifaces_for_bucket(item.key.qos, &item.key.wans)
-            {
+            for target in guard.ifaces.target_ifaces_for_node(
+                &item.key,
+                item.eff_rate_kbps,
+                item.eff_ceil_kbps,
+            ) {
                 map.entry(target.ifindex)
                     .or_default()
                     .push(item.class_id.get());
@@ -84,9 +89,10 @@ where
             .await
         {
             Ok(()) => {}
-            Err(e) if e.is_not_found() => {
+            Err(e) if e.is_no_device() => {
                 inner.mark_iface_down(ifindex);
             }
+            Err(e) if e.is_missing_object() => {}
             Err(err) => {
                 tracing::warn!(ifindex, error = %err, "GC batch delete failed");
             }

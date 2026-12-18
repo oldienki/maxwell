@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use nlink_tc::{HtbClassSpec, LinkInfo};
 
-use crate::allocator::WanScope;
-use crate::types::{ClassId, Qos, WanId};
+use crate::allocator::{Direction, NodeKey, WanScope};
+use crate::types::{ClassId, WanId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TrackedIface {
@@ -27,10 +27,14 @@ impl TrackedIface {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct IfaceTarget {
+pub(crate) struct NodeIfaceTarget {
     pub(crate) ifindex: u32,
     pub(crate) mtu: u32,
+    pub(crate) parent_class_id: Option<u16>,
     pub(crate) rate_kbps: u32,
+    pub(crate) ceil_kbps: u32,
+    pub(crate) burst_kb: Option<u32>,
+    pub(crate) is_inner: bool,
     pub(crate) needs_root: bool,
 }
 
@@ -202,83 +206,184 @@ impl InterfaceTable {
         }
     }
 
-    pub(crate) fn target_ifaces_for_bucket(&self, qos: Qos, scope: &WanScope) -> Vec<IfaceTarget> {
-        let mut targets = Vec::new();
-        if let Some(dl_kbps) = qos.download_kbps
-            && let Some(lan) = self.ifaces.get(&self.lan_iface)
-            && lan.is_up
-            && let Some(ifindex) = lan.ifindex
-        {
-            targets.push(IfaceTarget {
-                ifindex,
-                mtu: lan.mtu,
-                rate_kbps: dl_kbps,
-                needs_root: !lan.root_installed,
-            });
+    fn resolve_wans<'a>(&'a self, scope: &'a WanScope) -> &'a [WanId] {
+        match scope {
+            WanScope::Default => self.default_wans.as_slice(),
+            WanScope::Explicit(list) => list.as_ref(),
         }
+    }
 
-        if let Some(ul_kbps) = qos.upload_kbps {
-            let wans = match scope {
-                WanScope::Default => self.default_wans.as_slice(),
-                WanScope::Explicit(list) => list.as_ref(),
-            };
-            for wan in wans {
-                if let Some(entry) = self.ifaces.get(wan.as_ref())
-                    && entry.is_up
-                    && let Some(ifindex) = entry.ifindex
+    pub(crate) fn target_ifaces_for_node<K>(
+        &self,
+        key: &NodeKey<K>,
+        eff_rate_kbps: u32,
+        eff_ceil_kbps: u32,
+    ) -> Vec<NodeIfaceTarget> {
+        let mut targets = Vec::new();
+        match key {
+            NodeKey::Inner(inner) => match inner.dir {
+                Direction::Download => {
+                    if let Some(lan) = self.ifaces.get(&self.lan_iface)
+                        && lan.is_up
+                        && let Some(ifindex) = lan.ifindex
+                    {
+                        targets.push(NodeIfaceTarget {
+                            ifindex,
+                            mtu: lan.mtu,
+                            parent_class_id: inner.parent.map(ClassId::get),
+                            rate_kbps: eff_rate_kbps,
+                            ceil_kbps: eff_ceil_kbps,
+                            burst_kb: inner.tier.burst_kb,
+                            is_inner: true,
+                            needs_root: !lan.root_installed,
+                        });
+                    }
+                }
+                Direction::Upload => {
+                    for wan in self.resolve_wans(&inner.wans) {
+                        if let Some(entry) = self.ifaces.get(wan.as_ref())
+                            && entry.is_up
+                            && let Some(ifindex) = entry.ifindex
+                        {
+                            targets.push(NodeIfaceTarget {
+                                ifindex,
+                                mtu: entry.mtu,
+                                parent_class_id: inner.parent.map(ClassId::get),
+                                rate_kbps: eff_rate_kbps,
+                                ceil_kbps: eff_ceil_kbps,
+                                burst_kb: inner.tier.burst_kb,
+                                is_inner: true,
+                                needs_root: !entry.root_installed,
+                            });
+                        }
+                    }
+                }
+            },
+            NodeKey::Leaf(leaf) => {
+                if let Some(dl) = &leaf.download
+                    && let Some(lan) = self.ifaces.get(&self.lan_iface)
+                    && lan.is_up
+                    && let Some(ifindex) = lan.ifindex
                 {
-                    targets.push(IfaceTarget {
+                    targets.push(NodeIfaceTarget {
                         ifindex,
-                        mtu: entry.mtu,
-                        rate_kbps: ul_kbps,
-                        needs_root: !entry.root_installed,
+                        mtu: lan.mtu,
+                        parent_class_id: dl.parent.map(ClassId::get),
+                        rate_kbps: dl.eff_rate_kbps,
+                        ceil_kbps: dl.eff_ceil_kbps,
+                        burst_kb: dl.burst_kb,
+                        is_inner: false,
+                        needs_root: !lan.root_installed,
                     });
+                }
+                if let Some(ul) = &leaf.upload {
+                    for wan in self.resolve_wans(&leaf.wans) {
+                        if let Some(entry) = self.ifaces.get(wan.as_ref())
+                            && entry.is_up
+                            && let Some(ifindex) = entry.ifindex
+                        {
+                            targets.push(NodeIfaceTarget {
+                                ifindex,
+                                mtu: entry.mtu,
+                                parent_class_id: ul.parent.map(ClassId::get),
+                                rate_kbps: ul.eff_rate_kbps,
+                                ceil_kbps: ul.eff_ceil_kbps,
+                                burst_kb: ul.burst_kb,
+                                is_inner: false,
+                                needs_root: !entry.root_installed,
+                            });
+                        }
+                    }
                 }
             }
         }
         targets
     }
 
-    pub(crate) fn desired_spec_for_ifindex(
+    pub(crate) fn desired_spec_for_node_on_ifindex<K>(
         &self,
-        qos: Qos,
-        scope: &WanScope,
-        ifindex: u32,
         class_id: ClassId,
-    ) -> Option<HtbClassSpec> {
-        if let Some(dl_kbps) = qos.download_kbps
-            && let Some(lan) = self.ifaces.get(&self.lan_iface)
-            && lan.is_up
-            && lan.ifindex == Some(ifindex)
-        {
-            return Some(HtbClassSpec {
-                class_id: class_id.get(),
-                parent_class_id: None,
-                rate_kbps: dl_kbps,
-                ceil_kbps: dl_kbps,
-                burst_kb: None,
-                mtu: lan.mtu,
-            });
-        }
-
-        if let Some(ul_kbps) = qos.upload_kbps {
-            let wans = match scope {
-                WanScope::Default => self.default_wans.as_slice(),
-                WanScope::Explicit(list) => list.as_ref(),
-            };
-            for wan in wans {
-                if let Some(entry) = self.ifaces.get(wan.as_ref())
-                    && entry.is_up
-                    && entry.ifindex == Some(ifindex)
+        key: &NodeKey<K>,
+        eff_rate_kbps: u32,
+        eff_ceil_kbps: u32,
+        ifindex: u32,
+    ) -> Option<(bool, HtbClassSpec)> {
+        match key {
+            NodeKey::Inner(inner) => match inner.dir {
+                Direction::Download => {
+                    let lan = self.ifaces.get(&self.lan_iface)?;
+                    if lan.is_up && lan.ifindex == Some(ifindex) {
+                        return Some((
+                            true,
+                            HtbClassSpec {
+                                class_id: class_id.get(),
+                                parent_class_id: inner.parent.map(ClassId::get),
+                                rate_kbps: eff_rate_kbps,
+                                ceil_kbps: eff_ceil_kbps,
+                                burst_kb: inner.tier.burst_kb,
+                                mtu: lan.mtu,
+                            },
+                        ));
+                    }
+                }
+                Direction::Upload => {
+                    for wan in self.resolve_wans(&inner.wans) {
+                        if let Some(entry) = self.ifaces.get(wan.as_ref())
+                            && entry.is_up
+                            && entry.ifindex == Some(ifindex)
+                        {
+                            return Some((
+                                true,
+                                HtbClassSpec {
+                                    class_id: class_id.get(),
+                                    parent_class_id: inner.parent.map(ClassId::get),
+                                    rate_kbps: eff_rate_kbps,
+                                    ceil_kbps: eff_ceil_kbps,
+                                    burst_kb: inner.tier.burst_kb,
+                                    mtu: entry.mtu,
+                                },
+                            ));
+                        }
+                    }
+                }
+            },
+            NodeKey::Leaf(leaf) => {
+                if let Some(dl) = &leaf.download
+                    && let Some(lan) = self.ifaces.get(&self.lan_iface)
+                    && lan.is_up
+                    && lan.ifindex == Some(ifindex)
                 {
-                    return Some(HtbClassSpec {
-                        class_id: class_id.get(),
-                        parent_class_id: None,
-                        rate_kbps: ul_kbps,
-                        ceil_kbps: ul_kbps,
-                        burst_kb: None,
-                        mtu: entry.mtu,
-                    });
+                    return Some((
+                        false,
+                        HtbClassSpec {
+                            class_id: class_id.get(),
+                            parent_class_id: dl.parent.map(ClassId::get),
+                            rate_kbps: dl.eff_rate_kbps,
+                            ceil_kbps: dl.eff_ceil_kbps,
+                            burst_kb: dl.burst_kb,
+                            mtu: lan.mtu,
+                        },
+                    ));
+                }
+                if let Some(ul) = &leaf.upload {
+                    for wan in self.resolve_wans(&leaf.wans) {
+                        if let Some(entry) = self.ifaces.get(wan.as_ref())
+                            && entry.is_up
+                            && entry.ifindex == Some(ifindex)
+                        {
+                            return Some((
+                                false,
+                                HtbClassSpec {
+                                    class_id: class_id.get(),
+                                    parent_class_id: ul.parent.map(ClassId::get),
+                                    rate_kbps: ul.eff_rate_kbps,
+                                    ceil_kbps: ul.eff_ceil_kbps,
+                                    burst_kb: ul.burst_kb,
+                                    mtu: entry.mtu,
+                                },
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -317,6 +422,9 @@ fn dedup_wans(wans: Vec<WanId>) -> Vec<WanId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::allocator::{InnerKey, LeafDirBinding, LeafKey};
+    use crate::types::{RateTier, ScopeId};
+    use std::net::IpAddr;
 
     fn link(ifindex: u32, name: &str, is_up: bool, mtu: u32) -> LinkInfo {
         LinkInfo {
@@ -328,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn tracks_lan_default_and_explicit_wans_and_targets() {
+    fn tracks_lan_default_and_explicit_wans_and_node_targets() {
         let mut table = InterfaceTable::new(
             "br-lan".to_owned(),
             vec![WanId::from("eth0"), WanId::from("eth0")],
@@ -345,7 +453,6 @@ mod tests {
         table.mark_root_installed(10);
         table.mark_root_installed(20);
 
-        // Steady-state link update does not force reconcile
         assert_eq!(
             table.apply_link_info(&link(20, "eth0", true, 1492)),
             LinkTransition::UpdatedNoReconcile
@@ -358,34 +465,79 @@ mod tests {
             LinkTransition::NeedsReconcile(30)
         );
 
-        let qos = Qos {
-            download_kbps: Some(50_000),
-            upload_kbps: Some(10_000),
-        };
-        let def_targets = table.target_ifaces_for_bucket(qos, &WanScope::Default);
-        assert_eq!(
-            def_targets,
-            vec![
-                IfaceTarget {
-                    ifindex: 10,
-                    mtu: 1500,
-                    rate_kbps: 50_000,
-                    needs_root: false,
-                },
-                IfaceTarget {
-                    ifindex: 20,
-                    mtu: 1492,
-                    rate_kbps: 10_000,
-                    needs_root: false,
-                }
-            ]
-        );
+        let p_dl = ClassId::new(100).unwrap();
+        let p_ul = ClassId::new(101).unwrap();
+        let leaf_id = ClassId::new(105).unwrap();
 
-        let spec = table
-            .desired_spec_for_ifindex(qos, &WanScope::Default, 20, ClassId::new(100).unwrap())
-            .expect("eth0 is target");
-        assert_eq!(spec.mtu, 1492);
-        assert_eq!(spec.rate_kbps, 10_000);
+        // Inner(Download) targets LAN only
+        let dl_inner = NodeKey::<IpAddr>::Inner(InnerKey {
+            dir: Direction::Download,
+            parent: None,
+            wans: WanScope::Default,
+            tier: RateTier {
+                scope: ScopeId(1),
+                client: None,
+                ceil_kbps: 30_000,
+                burst_kb: Some(64),
+            },
+        });
+        let dl_targets = table.target_ifaces_for_node(&dl_inner, 30_000, 30_000);
+        assert_eq!(dl_targets.len(), 1);
+        assert_eq!(dl_targets[0].ifindex, 10);
+        assert!(dl_targets[0].is_inner);
+        assert_eq!(dl_targets[0].burst_kb, Some(64));
+
+        // Inner(Upload) targets WAN only
+        let ul_inner = NodeKey::<IpAddr>::Inner(InnerKey {
+            dir: Direction::Upload,
+            parent: None,
+            wans: WanScope::Default,
+            tier: RateTier {
+                scope: ScopeId(2),
+                client: None,
+                ceil_kbps: 5_000,
+                burst_kb: None,
+            },
+        });
+        let ul_targets = table.target_ifaces_for_node(&ul_inner, 5_000, 5_000);
+        assert_eq!(ul_targets.len(), 1);
+        assert_eq!(ul_targets[0].ifindex, 20);
+        assert!(ul_targets[0].is_inner);
+
+        // Asymmetric leaf carries independent parent and rates on LAN vs WAN
+        let leaf = NodeKey::<IpAddr>::Leaf(LeafKey {
+            download: Some(LeafDirBinding {
+                parent: Some(p_dl),
+                tier: None,
+                eff_rate_kbps: 100,
+                eff_ceil_kbps: 10_000,
+                burst_kb: None,
+            }),
+            upload: Some(LeafDirBinding {
+                parent: Some(p_ul),
+                tier: None,
+                eff_rate_kbps: 100,
+                eff_ceil_kbps: 2_000,
+                burst_kb: None,
+            }),
+            wans: WanScope::Default,
+        });
+        let (is_inner_lan, lan_spec) = table
+            .desired_spec_for_node_on_ifindex(leaf_id, &leaf, 0, 0, 10)
+            .expect("LAN spec present");
+        assert!(!is_inner_lan);
+        assert_eq!(lan_spec.parent_class_id, Some(100));
+        assert_eq!(lan_spec.rate_kbps, 100);
+        assert_eq!(lan_spec.ceil_kbps, 10_000);
+
+        let (is_inner_wan, wan_spec) = table
+            .desired_spec_for_node_on_ifindex(leaf_id, &leaf, 0, 0, 20)
+            .expect("WAN spec present");
+        assert!(!is_inner_wan);
+        assert_eq!(wan_spec.parent_class_id, Some(101));
+        assert_eq!(wan_spec.rate_kbps, 100);
+        assert_eq!(wan_spec.ceil_kbps, 2_000);
+        assert_eq!(wan_spec.mtu, 1492);
     }
 
     #[test]
@@ -394,17 +546,14 @@ mod tests {
         table.apply_link_info(&link(20, "eth0", true, 1492));
         table.mark_root_installed(20);
 
-        // Link recreated with new ifindex -> requires reconcile and clears root_installed
         assert_eq!(
             table.apply_link_info(&link(25, "eth0", true, 1492)),
             LinkTransition::NeedsReconcile(25)
         );
 
-        // Delete by ifindex without name
         assert!(table.apply_link_deleted(25, None));
         assert!(!table.is_up_ifindex(25));
 
-        // Failover from eth0 (now brought back up) to eth1
         table.apply_link_info(&link(25, "eth0", true, 1492));
         let upd = table.set_default_wans(vec![WanId::from("eth1")]);
         assert_eq!(upd.added_to_probe, vec!["eth1"]);
@@ -423,18 +572,33 @@ mod tests {
         assert!(!table.apply_link_deleted(99, Some("docker0")));
         assert!(!table.mark_root_missing(99));
 
-        let ul_only = Qos {
-            download_kbps: None,
-            upload_kbps: Some(5_000),
-        };
+        let ul_only = NodeKey::<IpAddr>::Leaf(LeafKey {
+            download: None,
+            upload: Some(LeafDirBinding {
+                parent: None,
+                tier: None,
+                eff_rate_kbps: 5_000,
+                eff_ceil_kbps: 5_000,
+                burst_kb: None,
+            }),
+            wans: WanScope::Default,
+        });
+        assert!(table.target_ifaces_for_node(&ul_only, 0, 0).is_empty());
+
+        let ul_explicit_empty = NodeKey::<IpAddr>::Leaf(LeafKey {
+            download: None,
+            upload: Some(LeafDirBinding {
+                parent: None,
+                tier: None,
+                eff_rate_kbps: 5_000,
+                eff_ceil_kbps: 5_000,
+                burst_kb: None,
+            }),
+            wans: WanScope::Explicit(Box::new([])),
+        });
         assert!(
             table
-                .target_ifaces_for_bucket(ul_only, &WanScope::Default)
-                .is_empty()
-        );
-        assert!(
-            table
-                .target_ifaces_for_bucket(ul_only, &WanScope::Explicit(Box::new([])))
+                .target_ifaces_for_node(&ul_explicit_empty, 0, 0)
                 .is_empty()
         );
     }
