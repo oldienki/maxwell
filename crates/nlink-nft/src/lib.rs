@@ -167,6 +167,15 @@ impl PacketField {
             | PacketField::L4Proto => 1,
         }
     }
+
+    fn byte_len(self) -> u32 {
+        match self {
+            PacketField::Ipv6Src | PacketField::Ipv6Dst => 16,
+            PacketField::Ipv4Src | PacketField::Ipv4Dst => 4,
+            PacketField::L4SrcPort | PacketField::L4DstPort => 2,
+            PacketField::L4Proto => 1,
+        }
+    }
 }
 
 /// High-level statement compiled into `nf_tables` VM expressions.
@@ -222,6 +231,15 @@ pub enum Stmt {
         total: u16,
         bypass: bool,
         fanout: bool,
+    },
+    /// Queues packets to a dynamic queue number computed as
+    /// `jhash(field, seed) % total + num` (Linux kernel >= 5.10, `NFTA_QUEUE_SREG_QNUM`).
+    QueueByHash {
+        field: PacketField,
+        num: u16,
+        total: u16,
+        seed: u32,
+        bypass: bool,
     },
 }
 
@@ -1026,6 +1044,32 @@ fn emit_stmt<I: Iterator<Item = String>>(msg: &mut MsgBuilder, stmt: &Stmt, anon
                 }
             });
         }
+        Stmt::QueueByHash {
+            field,
+            num,
+            total,
+            seed,
+            bypass,
+        } => {
+            emit_load_field(msg, *field, NFT_REG32_00);
+            emit_expr(msg, "hash", |m| {
+                m.put_u32_be(NFTA_HASH_SREG, NFT_REG32_00);
+                m.put_u32_be(NFTA_HASH_DREG, NFT_REG32_00);
+                m.put_u32_be(NFTA_HASH_LEN, field.byte_len());
+                m.put_u32_be(NFTA_HASH_MODULUS, u32::from((*total).max(1)));
+                m.put_u32_be(NFTA_HASH_SEED, *seed);
+                if *num != 0 {
+                    m.put_u32_be(NFTA_HASH_OFFSET, u32::from(*num));
+                }
+                m.put_u32_be(NFTA_HASH_TYPE, NFT_HASH_JENKINS);
+            });
+            emit_expr(msg, "queue", |m| {
+                m.put_u32_be(NFTA_QUEUE_SREG_QNUM, NFT_REG32_00);
+                if *bypass {
+                    m.put_u16_be(NFTA_QUEUE_FLAGS, NFT_QUEUE_FLAG_BYPASS);
+                }
+            });
+        }
     }
 }
 
@@ -1692,5 +1736,60 @@ mod tests {
         assert_eq!(val1[0].0, NFTA_DATA_VALUE);
         assert_eq!(val1[0].1.len(), 16);
         assert_eq!(&val1[0].1[..4], b"eth1");
+    }
+
+    #[test]
+    fn happy_path_queue_by_hash_stmt_wire_bytes() {
+        let mut sock = NftSocket::open().expect("open netfilter socket");
+        let mut batch = sock.batch();
+        batch.add_rule(
+            Family::Inet,
+            "k4dpi",
+            "forward",
+            &RuleSpec {
+                stmts: vec![Stmt::QueueByHash {
+                    field: PacketField::Ipv4Src,
+                    num: 10,
+                    total: 4,
+                    seed: 0x1234_5678,
+                    bypass: true,
+                }],
+            },
+        );
+        let (_sock, bytes, _) = batch.finish_bytes();
+        let msgs = parse_nlmsgs(&bytes);
+        let exprs = parse_rule_exprs(msgs[1].3);
+        assert_eq!(exprs.len(), 3);
+        assert_eq!(exprs[0].0, "payload");
+        assert_eq!(exprs[1].0, "hash");
+        assert_eq!(exprs[2].0, "queue");
+
+        let hash_attr = |t: u16| -> Option<u32> {
+            exprs[1]
+                .1
+                .iter()
+                .find(|(k, _)| *k == t)
+                .map(|(_, v)| u32::from_be_bytes(v.as_slice().try_into().unwrap()))
+        };
+        assert_eq!(hash_attr(NFTA_HASH_SREG), Some(NFT_REG32_00));
+        assert_eq!(hash_attr(NFTA_HASH_DREG), Some(NFT_REG32_00));
+        assert_eq!(hash_attr(NFTA_HASH_LEN), Some(4));
+        assert_eq!(hash_attr(NFTA_HASH_MODULUS), Some(4));
+        assert_eq!(hash_attr(NFTA_HASH_SEED), Some(0x1234_5678));
+        assert_eq!(hash_attr(NFTA_HASH_OFFSET), Some(10));
+        assert_eq!(hash_attr(NFTA_HASH_TYPE), Some(NFT_HASH_JENKINS));
+
+        let q_sreg = exprs[2]
+            .1
+            .iter()
+            .find(|(k, _)| *k == NFTA_QUEUE_SREG_QNUM)
+            .map(|(_, v)| u32::from_be_bytes(v.as_slice().try_into().unwrap()));
+        assert_eq!(q_sreg, Some(NFT_REG32_00));
+        let q_flags = exprs[2]
+            .1
+            .iter()
+            .find(|(k, _)| *k == NFTA_QUEUE_FLAGS)
+            .map(|(_, v)| u16::from_be_bytes(v.as_slice().try_into().unwrap()));
+        assert_eq!(q_flags, Some(NFT_QUEUE_FLAG_BYPASS));
     }
 }

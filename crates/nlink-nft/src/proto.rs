@@ -190,8 +190,18 @@ pub const NFTA_IMMEDIATE_DATA: u16 = 2;
 pub const NFTA_QUEUE_NUM: u16 = 1;
 pub const NFTA_QUEUE_TOTAL: u16 = 2;
 pub const NFTA_QUEUE_FLAGS: u16 = 3;
+pub const NFTA_QUEUE_SREG_QNUM: u16 = 4;
 pub const NFT_QUEUE_FLAG_BYPASS: u16 = 0x01;
 pub const NFT_QUEUE_FLAG_CPU_FANOUT: u16 = 0x02;
+
+pub const NFT_HASH_JENKINS: u32 = 0;
+pub const NFTA_HASH_SREG: u16 = 1;
+pub const NFTA_HASH_DREG: u16 = 2;
+pub const NFTA_HASH_LEN: u16 = 3;
+pub const NFTA_HASH_MODULUS: u16 = 4;
+pub const NFTA_HASH_SEED: u16 = 5;
+pub const NFTA_HASH_OFFSET: u16 = 6;
+pub const NFTA_HASH_TYPE: u16 = 7;
 
 pub const NFTA_COUNTER_BYTES: u16 = 1;
 pub const NFTA_COUNTER_PACKETS: u16 = 2;
