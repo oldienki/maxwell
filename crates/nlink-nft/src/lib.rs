@@ -508,6 +508,23 @@ impl<'a> NftBatch<'a> {
         self
     }
 
+    /// Removes every element of a set: `NFT_MSG_DELSETELEM` without an element list.
+    ///
+    /// With elements added in the same batch, the set changes atomically: no packet sees it
+    /// empty.
+    pub fn flush_set(&mut self, family: Family, table: &str, set: &str) -> &mut Self {
+        let seq = self.sock.next_seq();
+        let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELSETELEM;
+        let s = self
+            .msg
+            .begin_nfmsg(t, NLM_F_REQUEST, seq, family.as_u8(), 0);
+        self.msg.put_str(NFTA_SET_ELEM_LIST_TABLE, table);
+        self.msg.put_str(NFTA_SET_ELEM_LIST_SET, set);
+        self.msg.end_msg(s);
+        self.record_inner_msg(s, seq);
+        self
+    }
+
     /// Inserts sorted, non-overlapping inclusive `(start, end)` intervals into an interval set.
     pub fn add_interval_elems(
         &mut self,
@@ -1517,6 +1534,24 @@ mod tests {
             &mut empty_anon,
         );
         assert!(msg_zero_shifted.into_bytes().is_empty());
+    }
+
+    #[test]
+    fn happy_path_flush_set_wire_bytes_name_no_element() {
+        let mut sock = NftSocket::open().expect("open netfilter socket");
+        let mut batch = sock.batch();
+        batch.flush_set(Family::Inet, "k4dpi", "st_prof_0");
+
+        let (_sock, bytes, _) = batch.finish_bytes();
+        let msgs = parse_nlmsgs(&bytes);
+        // Batch begin, the message, batch end.
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[1].0, (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELSETELEM);
+        let attrs = parse_nlattrs(&msgs[1].3[4..]);
+        let names: Vec<u16> = attrs.iter().map(|(t, _)| *t).collect();
+        assert_eq!(names, [NFTA_SET_ELEM_LIST_TABLE, NFTA_SET_ELEM_LIST_SET]);
+        assert_eq!(attrs[0].1, b"k4dpi\0");
+        assert_eq!(attrs[1].1, b"st_prof_0\0");
     }
 
     #[test]
