@@ -47,9 +47,10 @@ just lint
 
 | Crate | Package Name | Custom Runner | Suites | Kernel / CLI Dependencies |
 | :--- | :--- | :--- | :--- | :--- |
+| `crates/nlink-core` | `nlink-core` | — | Unit (`--lib`) | None |
 | `crates/nlink-tc` | `nlink-tc` | [crates/nlink-tc/run-tests.sh](crates/nlink-tc/run-tests.sh) | Unit (`--lib`), E2E [netns_htab.rs](crates/nlink-tc/tests/netns_htab.rs) | `unshare -Urn`, `ip`, `tc`, `dummy`, `sch_htb`, `sch_fq_codel` |
 | `crates/qos-pool` | `qos-pool` | [crates/qos-pool/run-tests.sh](crates/qos-pool/run-tests.sh) | Unit (`--lib`), E2E [netns_pool.rs](crates/qos-pool/tests/netns_pool.rs) | `unshare -Urn`, `ip`, `tc`, `dummy`, `sch_htb`, `sch_fq_codel` |
-| `crates/nlink-nft` | `nlink-nft` | [crates/nlink-nft/run-tests.sh](crates/nlink-nft/run-tests.sh) | Unit (`--lib`); E2E skipped until `tests/*.rs` exists | `unshare -Urn`, `ip`, `nft`, `nf_tables` (when E2E added) |
+| `crates/nlink-nft` | `nlink-nft` | [crates/nlink-nft/run-tests.sh](crates/nlink-nft/run-tests.sh) | Unit (`--lib`), E2E [netns_e2e.rs](crates/nlink-nft/tests/netns_e2e.rs) (`--include-ignored` in netns) | `unshare -Urn`, `ip`, `nft`, `nf_tables` |
 | `crates/core` | `maxwell-core` | — | Unit (`--lib`) | None |
 | `crates/wildcard-dns` | `wildcard-dns` | — | Unit (`--lib`) | None |
 
@@ -127,6 +128,7 @@ Every crate `run-tests.sh` follows five ordered stages:
    - Verifies `vng` exists in `PATH`.
    - Compiles binaries on the host (`cargo test -p <pkg> --all-features "${CARGO_TARGET_ARGS[@]}" --no-run --message-format=json`) because `virtme-ng` mounts the host filesystem read-only.
    - Builds a base64-encoded shell script that sets `PATH="$PATH:/usr/sbin:/sbin"`, runs `ip link set lo up`, and invokes each test binary with `--nocapture --test-threads=1`.
+   - *Send buffer step (only [crates/nlink-nft/run-tests.sh](crates/nlink-nft/run-tests.sh)):* sets `wmem_max` to 212992 and `wmem_default` to 4 MiB in the guest. It then runs `test_oversized_batch_does_not_shrink_send_buffer` inside `unshare -Urn` with `NLINK_NFT_LARGE_WMEM=1`. The test skips itself in every other mode. Host values do not change.
    - Executes `vng --user root "${RUN_ARGS[@]}" --exec ...`, honoring optional `VNG_KERNEL=/path/to/vmlinuz` and printing a readability hint if `/boot/vmlinuz-$(uname -r)` is mode `0600`.
 4. **Units-only host mode (`RUN_INTEGRATE=0`):**
    - Executes `cargo test -p <pkg> --all-features "${CARGO_TARGET_ARGS[@]}" -- --nocapture` directly without creating namespaces.

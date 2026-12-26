@@ -1,10 +1,14 @@
-//! Netlink socket wrapper with `NETLINK_EXT_ACK` and `NETLINK_CAP_ACK` support.
+//! Async `NETLINK_NETFILTER` socket wrapper with `NETLINK_EXT_ACK` and `NETLINK_CAP_ACK` support.
 
-use crate::nlmsg::align4;
-use crate::proto::*;
+use crate::NftBatch;
+use crate::proto::{NETLINK_NETFILTER, NLMSG_ERROR};
+use nlink_core::{
+    ExtAck, NetlinkSocket, NlError, SocketConfig, parse_nlmsg_error, replies_in_range,
+};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::Arc;
 use thiserror::Error;
+use tokio::sync::Mutex;
 
 /// Errors returned by `nlink-nft` operations.
 #[derive(Debug, Error)]
@@ -21,209 +25,252 @@ pub enum NftError {
     InvalidSpec(&'static str),
 }
 
-/// Synchronous `NETLINK_NETFILTER` socket bound to the kernel.
+impl From<NlError> for NftError {
+    fn from(err: NlError) -> Self {
+        match err {
+            NlError::Io(e) => Self::Io(e),
+            NlError::Overrun => Self::Io(io::Error::from_raw_os_error(libc::ENOBUFS)),
+            NlError::Malformed(msg) => Self::Io(io::Error::new(io::ErrorKind::InvalidData, msg)),
+        }
+    }
+}
+
+/// Async `NETLINK_NETFILTER` socket (`Send + Sync`) backed by `tokio::task::spawn_blocking`.
+///
+/// Linux executes `nf_tables_commit` synchronously inside `send()`, so committing on Tokio's
+/// blocking thread pool keeps reactor worker threads responsive.
 pub struct NftSocket {
-    fd: OwnedFd,
-    seq: u32,
+    sock: Arc<Mutex<NetlinkSocket>>,
 }
 
 impl NftSocket {
     /// Opens and binds a new `NETLINK_NETFILTER` socket with extended ACK reporting enabled.
     pub fn open() -> Result<Self, NftError> {
-        unsafe {
-            let raw = libc::socket(
-                libc::AF_NETLINK,
-                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                NETLINK_NETFILTER,
-            );
-            if raw < 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-            let fd = OwnedFd::from_raw_fd(raw);
-
-            let one: libc::c_int = 1;
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_NETLINK,
-                NETLINK_EXT_ACK,
-                &one as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_NETLINK,
-                NETLINK_CAP_ACK,
-                &one as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-
-            let mut addr: libc::sockaddr_nl = std::mem::zeroed();
-            addr.nl_family = libc::AF_NETLINK as u16;
-            if libc::bind(
-                fd.as_raw_fd(),
-                &addr as *const _ as *const libc::sockaddr,
-                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-            ) < 0
-            {
-                return Err(io::Error::last_os_error().into());
-            }
-
-            Ok(Self { fd, seq: 1 })
-        }
+        let sock = NetlinkSocket::open(NETLINK_NETFILTER, SocketConfig::request())?;
+        Ok(Self {
+            sock: Arc::new(Mutex::new(sock)),
+        })
     }
 
-    pub(crate) fn next_seq(&mut self) -> u32 {
-        let s = self.seq;
-        self.seq = self.seq.wrapping_add(1);
-        s
-    }
-
-    pub(crate) fn send_and_recv_acks(
-        &self,
-        payload: &[u8],
-        min_seq: u32,
-        max_seq: u32,
-    ) -> Result<(), NftError> {
-        unsafe {
-            let mut dst: libc::sockaddr_nl = std::mem::zeroed();
-            dst.nl_family = libc::AF_NETLINK as u16;
-
-            let sent = libc::sendto(
-                self.fd.as_raw_fd(),
-                payload.as_ptr() as *const libc::c_void,
-                payload.len(),
-                0,
-                &dst as *const _ as *const libc::sockaddr,
-                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-            );
-            if sent < 0 {
-                return Err(io::Error::last_os_error().into());
-            }
+    /// Atomically commits `batch` to the kernel and awaits `NLMSG_ERROR` ACK / `NETLINK_EXT_ACK`.
+    ///
+    /// Cancellation-safe with respect to socket framing: dropping the returned future does not
+    /// abort an in-flight kernel batch, and the blocking task retains the socket lock until the
+    /// reply queue is drained.
+    ///
+    /// # Errors
+    ///
+    /// [`NftError::Kernel`] means that the kernel applied nothing. An [`NftError::Io`] with
+    /// `ENOBUFS` means that replies were lost and the outcome is unknown.
+    pub async fn commit(&self, batch: NftBatch) -> Result<(), NftError> {
+        if batch.is_empty() {
+            return Ok(());
         }
 
-        let mut rx = vec![0u8; 32768];
-        loop {
-            let n = unsafe {
-                libc::recv(
-                    self.fd.as_raw_fd(),
-                    rx.as_mut_ptr() as *mut libc::c_void,
-                    rx.len(),
-                    0,
-                )
+        let mut guard = Arc::clone(&self.sock).lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let seq_count = batch.seq_count();
+            let base_seq = guard.alloc_seq_range(seq_count);
+            let (bytes, _, ack_seq) = batch.finish_bytes(base_seq);
+            let Some(ack_seq) = ack_seq else {
+                return Ok(());
             };
-            if n < 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-            let buf = &rx[..n as usize];
-            let mut off = 0;
-            while off + 16 <= buf.len() {
-                let nlmsg_len = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
-                let nlmsg_type = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().unwrap());
-                let nlmsg_flags = u16::from_ne_bytes(buf[off + 6..off + 8].try_into().unwrap());
-                let nlmsg_seq = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().unwrap());
-
-                if nlmsg_len < 16 || off + nlmsg_len > buf.len() {
-                    break;
-                }
-
-                if nlmsg_type == NLMSG_ERROR && nlmsg_len >= 20 {
-                    let err = i32::from_ne_bytes(buf[off + 16..off + 20].try_into().unwrap());
-                    if err != 0 {
-                        let errno = -err;
-                        let (mut ext_ack, bad_offs) =
-                            parse_ext_ack(&buf[off + 20..off + nlmsg_len], nlmsg_flags);
-                        if ext_ack.is_empty() {
-                            ext_ack = io::Error::from_raw_os_error(errno).to_string();
-                        }
-                        return Err(NftError::Kernel {
-                            errno,
-                            offset: bad_offs,
-                            ext_ack,
-                        });
-                    }
-                    if nlmsg_seq == max_seq {
-                        return Ok(());
-                    }
-                } else if nlmsg_type == NLMSG_DONE && nlmsg_seq >= min_seq {
-                    return Ok(());
-                }
-
-                off += align4(nlmsg_len);
-            }
-        }
+            guard.reserve_sndbuf(bytes.len());
+            send_and_recv_acks(
+                &guard,
+                &bytes,
+                BatchReplies::new(base_seq, seq_count, ack_seq),
+            )
+        })
+        .await
+        .map_err(|e| NftError::Io(io::Error::other(e)))?
     }
 }
 
-fn parse_ext_ack(mut data: &[u8], flags: u16) -> (String, Option<u32>) {
-    if (flags & NLM_F_ACK_TLVS) == 0 {
-        return (String::new(), None);
-    }
-    // With NETLINK_CAP_ACK set (NLM_F_CAPPED), the kernel echoes only the 16-byte nlmsghdr
-    // (whose nlmsg_len still reflects the original uncapped message length).
-    // Otherwise it echoes the full aligned request message.
-    let skip = if (flags & NLM_F_CAPPED) != 0 {
-        16
-    } else if data.len() >= 4 {
-        let inner_len = u32::from_ne_bytes(data[..4].try_into().unwrap()) as usize;
-        align4(inner_len)
-    } else {
-        return (String::new(), None);
-    };
-    if data.len() < skip {
-        return (String::new(), None);
-    }
-    data = &data[skip..];
+/// Replies to 1 batch, collected from every queued datagram.
+struct BatchReplies {
+    base_seq: u32,
+    seq_count: u32,
+    ack_seq: u32,
+    error: Option<ExtAck>,
+    acked: bool,
+    overrun: bool,
+}
 
-    let mut msg = String::new();
-    let mut offset = None;
-    let mut pos = 0;
-    while pos + 4 <= data.len() {
-        let alen = u16::from_ne_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
-        let atype = u16::from_ne_bytes(data[pos + 2..pos + 4].try_into().unwrap()) & 0x3FFF;
-        if alen < 4 || pos + alen > data.len() {
-            break;
+impl BatchReplies {
+    fn new(base_seq: u32, seq_count: u32, ack_seq: u32) -> Self {
+        Self {
+            base_seq,
+            seq_count,
+            ack_seq,
+            error: None,
+            acked: false,
+            overrun: false,
         }
-        let val = &data[pos + 4..pos + alen];
-        match atype {
-            NLMSGERR_ATTR_MSG => {
-                let s = std::str::from_utf8(val)
-                    .unwrap_or("")
-                    .trim_end_matches('\0');
-                msg = s.to_string();
-            }
-            NLMSGERR_ATTR_OFFS if val.len() >= 4 => {
-                offset = Some(u32::from_ne_bytes(val[..4].try_into().unwrap()));
-            }
-            _ => {}
-        }
-        pos += align4(alen);
     }
-    (msg, offset)
+
+    /// Records the replies of 1 datagram and skips those of other requests.
+    fn push(&mut self, datagram: &[u8]) -> Result<(), NftError> {
+        for item in replies_in_range(datagram, self.base_seq, self.seq_count) {
+            let (hdr, payload) = item?;
+            if hdr.nlmsg_type != NLMSG_ERROR {
+                continue;
+            }
+            match parse_nlmsg_error(&hdr, payload)? {
+                Some(ack) => {
+                    self.error.get_or_insert(ack);
+                }
+                None => self.acked |= hdr.nlmsg_seq == self.ack_seq,
+            }
+        }
+        Ok(())
+    }
+
+    /// Selects the outcome. A kernel error wins, because it proves that nothing was applied.
+    fn finish(self) -> Result<(), NftError> {
+        if let Some(ack) = self.error {
+            let ext_ack = ack
+                .msg
+                .unwrap_or_else(|| io::Error::from_raw_os_error(ack.errno).to_string());
+            return Err(NftError::Kernel {
+                errno: ack.errno,
+                offset: ack.offset,
+                ext_ack,
+            });
+        }
+        if self.overrun {
+            return Err(NlError::Overrun.into());
+        }
+        if !self.acked {
+            return Err(NftError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "kernel did not acknowledge the batch",
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Drains stale queued replies, sends the batch, and takes every reply without waiting.
+///
+/// The kernel processes a batch inside `send`, so all replies are queued when it returns.
+fn send_and_recv_acks(
+    sock: &NetlinkSocket,
+    payload: &[u8],
+    mut replies: BatchReplies,
+) -> Result<(), NftError> {
+    let mut rx = vec![0u8; 32768];
+    loop {
+        match sock.try_recv(&mut rx) {
+            Ok(Some(_)) | Err(NlError::Overrun) => {}
+            Ok(None) => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    sock.send(payload)?;
+
+    loop {
+        match sock.try_recv(&mut rx) {
+            Ok(Some(n)) => replies.push(&rx[..n])?,
+            Ok(None) => return replies.finish(),
+            Err(NlError::Overrun) => replies.overrun = true,
+            Err(err) => return Err(err.into()),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nlink_core::NlMsgBuilder;
+
+    /// Builds 1 datagram of `NLMSG_ERROR` replies from `(seq, -errno or 0)` pairs.
+    fn datagram(replies: &[(u32, i32)]) -> Vec<u8> {
+        let mut b = NlMsgBuilder::new();
+        for &(seq, code) in replies {
+            let start = b.begin_msg(NLMSG_ERROR, 0, seq, 0);
+            b.put_bytes(&code.to_ne_bytes());
+            b.put_bytes(&[0u8; 16]);
+            b.end_msg(start);
+        }
+        b.into_vec()
+    }
+
+    fn outcome(overrun: bool, replies: &[(u32, i32)]) -> Result<(), NftError> {
+        let mut state = BatchReplies::new(10, 4, 12);
+        state
+            .push(&datagram(replies))
+            .expect("well-formed datagram");
+        state.overrun = overrun;
+        state.finish()
+    }
+
+    fn io_error(result: Result<(), NftError>) -> io::Error {
+        match result {
+            Err(NftError::Io(err)) => err,
+            other => panic!("expected NftError::Io, got {other:?}"),
+        }
+    }
 
     #[test]
-    fn test_parse_ext_ack_capped_offs_and_msg() {
-        let mut payload = Vec::new();
-        // Echoed 16-byte nlmsghdr with original nlmsg_len=200
-        payload.extend_from_slice(&200u32.to_ne_bytes());
-        payload.extend_from_slice(&[0u8; 12]);
-        // NLMSGERR_ATTR_OFFS = 104
-        payload.extend_from_slice(&8u16.to_ne_bytes());
-        payload.extend_from_slice(&NLMSGERR_ATTR_OFFS.to_ne_bytes());
-        payload.extend_from_slice(&104u32.to_ne_bytes());
-        // NLMSGERR_ATTR_MSG = "bad attr\0"
-        let text = b"bad attr\0";
-        payload.extend_from_slice(&((4 + text.len()) as u16).to_ne_bytes());
-        payload.extend_from_slice(&NLMSGERR_ATTR_MSG.to_ne_bytes());
-        payload.extend_from_slice(text);
-        payload.extend_from_slice(&[0u8; 3]); // align4 padding
+    fn batch_replies_accepts_its_ack_and_ignores_foreign_errors() {
+        outcome(false, &[(9, -libc::EPERM), (12, 0), (14, -libc::EPERM)])
+            .expect("only the reply for seq 12 belongs to the batch");
+    }
 
-        let (msg, offs) = parse_ext_ack(&payload, NLM_F_CAPPED | NLM_F_ACK_TLVS);
-        assert_eq!(msg, "bad attr");
-        assert_eq!(offs, Some(104));
+    #[test]
+    fn batch_replies_reports_the_first_error_despite_ack_and_overrun() {
+        for overrun in [false, true] {
+            let result = outcome(overrun, &[(11, -libc::ENOENT), (10, -libc::EBUSY), (12, 0)]);
+            assert!(matches!(
+                result,
+                Err(NftError::Kernel { errno, .. }) if errno == libc::ENOENT
+            ));
+        }
+    }
+
+    #[test]
+    fn batch_replies_without_an_ack_is_an_error() {
+        let lost = io_error(outcome(true, &[(12, 0)]));
+        assert_eq!(lost.raw_os_error(), Some(libc::ENOBUFS));
+
+        for replies in [&[][..], &[(3, 0), (99, -libc::EPERM)], &[(11, 0)]] {
+            let err = io_error(outcome(false, replies));
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[test]
+    fn converts_nl_error_variants_without_changing_public_api() {
+        let overrun = NftError::from(NlError::Overrun);
+        assert!(matches!(
+            overrun,
+            NftError::Io(ref e) if e.raw_os_error() == Some(libc::ENOBUFS)
+        ));
+
+        let malformed = NftError::from(NlError::Malformed("bad len"));
+        assert!(matches!(
+            malformed,
+            NftError::Io(ref e) if e.kind() == io::ErrorKind::InvalidData
+        ));
+    }
+
+    #[test]
+    fn nft_socket_and_batch_send_sync_bounds() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        fn assert_send_static<T: Send + 'static>() {}
+        assert_send_sync::<NftSocket>();
+        assert_send_static::<NftBatch>();
+    }
+
+    #[tokio::test]
+    async fn empty_batch_commit_is_noop() {
+        let sock = NftSocket::open().expect("open netfilter socket");
+        let empty = NftBatch::new();
+        assert!(empty.is_empty());
+        sock.commit(empty)
+            .await
+            .expect("empty batch commit must succeed without I/O");
     }
 }

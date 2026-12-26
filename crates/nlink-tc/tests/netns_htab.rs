@@ -290,3 +290,66 @@ async fn htb_parent_cap_child_leaves_and_ordered_deletion() {
             .is_empty()
     );
 }
+
+fn small_class(class_id: u16) -> HtbClassSpec {
+    HtbClassSpec {
+        class_id,
+        parent_class_id: None,
+        rate_kbps: 1_000,
+        ceil_kbps: 2_000,
+        burst_kb: None,
+        mtu: 1500,
+    }
+}
+
+async fn classes_on_dummy(sock: &TcSocket, iface: &str, ids: &[u16]) -> u32 {
+    let ifindex = sock
+        .get_link_by_name(iface)
+        .await
+        .unwrap()
+        .expect("dummy interface should exist")
+        .ifindex;
+    sock.ensure_htb_root(ifindex, 0xFFFF).await.unwrap();
+    for &id in ids {
+        sock.upsert_htb_class(ifindex, small_class(id))
+            .await
+            .unwrap();
+    }
+    ifindex
+}
+
+#[tokio::test]
+async fn htb_delete_batch_larger_than_receive_buffer() {
+    let iface = "dummy-bulk0";
+    let _dummy = DummyIface::create(iface);
+    let sock = TcSocket::connect().expect("TcSocket::connect");
+    let ids: Vec<u16> = (1..=1000).collect();
+    let ifindex = classes_on_dummy(&sock, iface, &ids).await;
+
+    // An empty batch sends nothing.
+    sock.delete_htb_classes_batch(ifindex, &[]).await.unwrap();
+    assert_eq!(sock.dump_htb_classes(ifindex).await.unwrap().len(), 1000);
+
+    sock.delete_htb_classes_batch(ifindex, &ids)
+        .await
+        .expect("every class is deleted, so the batch succeeds");
+    assert!(sock.dump_htb_classes(ifindex).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn htb_delete_batch_reports_missing_class_and_deletes_the_rest() {
+    let iface = "dummy-bulk1";
+    let _dummy = DummyIface::create(iface);
+    let sock = TcSocket::connect().expect("TcSocket::connect");
+    let mut ids: Vec<u16> = (1..=300).collect();
+    let ifindex = classes_on_dummy(&sock, iface, &ids).await;
+
+    // The missing class is in the first chunk, so later chunks must still run.
+    ids.insert(5, 0x2000);
+    let err = sock
+        .delete_htb_classes_batch(ifindex, &ids)
+        .await
+        .expect_err("class 1:2000 does not exist");
+    assert!(err.is_missing_object(), "unexpected error: {err}");
+    assert!(sock.dump_htb_classes(ifindex).await.unwrap().is_empty());
+}

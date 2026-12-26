@@ -114,7 +114,19 @@ for line in sys.stdin:
 
     GUEST_CMD='set -euo pipefail; export PATH="$PATH:/usr/sbin:/sbin"; ip link set lo up'
     for bin in "${TEST_BINS[@]}"; do
-        GUEST_CMD+="; $(printf '%q' "$bin") --nocapture --test-threads=1"
+        GUEST_CMD+="; $(printf '%q' "$bin") --include-ignored --nocapture --test-threads=1"
+    done
+
+    # The send buffer test needs `wmem_default` above `2 * wmem_max`. Set both in the guest only.
+    # A rootless namespace cannot execute files below a private home directory, so copy the binary.
+    for bin in "${TEST_BINS[@]}"; do
+        [[ "$(basename -- "$bin")" == netns_e2e-* ]] || continue
+        GUEST_CMD+="; echo 212992 > /proc/sys/net/core/wmem_max"
+        GUEST_CMD+="; echo 4194304 > /proc/sys/net/core/wmem_default"
+        GUEST_CMD+="; install -m 755 $(printf '%q' "$bin") /tmp/netns_e2e"
+        GUEST_CMD+="; NLINK_NFT_LARGE_WMEM=1 unshare -Urn /tmp/netns_e2e --ignored --nocapture --exact test_oversized_batch_does_not_shrink_send_buffer | tee /tmp/wmem.log"
+        # `--exact` also succeeds when no test matches.
+        GUEST_CMD+="; grep -q '1 passed' /tmp/wmem.log"
     done
     GUEST_CMD_B64="$(printf '%s' "$GUEST_CMD" | base64 -w0)"
 
@@ -147,5 +159,5 @@ cargo test -p nlink-nft --all-features "${CARGO_TARGET_ARGS[@]}" --no-run
 exec unshare -Urn bash -c '
     export PATH="$PATH:/usr/sbin:/sbin"
     ip link set lo up
-    cargo test -p nlink-nft --all-features "$@" -- --nocapture --test-threads=1
+    cargo test -p nlink-nft --all-features "$@" -- --include-ignored --nocapture --test-threads=1
 ' _ "${CARGO_TARGET_ARGS[@]}"

@@ -1,6 +1,6 @@
 [package]
 name = "nlink-nft"
-description = "Minimal zero-dependency Netlink client for Linux nf_tables"
+description = "Minimal async Netlink client for Linux nf_tables"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -8,5 +8,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+nlink-core = { workspace = true }
 thiserror = { workspace = true }
 libc = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }

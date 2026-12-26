@@ -1,14 +1,28 @@
+use nlink_core::{ExtAck, NlError};
+use std::fmt;
 use std::io;
 use thiserror::Error;
+
+struct KernelDetail<'a>(Option<&'a str>, &'a io::Error);
+
+impl fmt::Display for KernelDetail<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(msg) => f.write_str(msg),
+            None => fmt::Display::fmt(self.1, f),
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum TcError {
     #[error("netlink I/O error: {0}")]
     Io(#[from] io::Error),
 
-    #[error("kernel netlink error (errno {code}): {source}")]
+    #[error("kernel netlink error (errno {code}): {}", KernelDetail(.ext_ack.as_deref(), .source))]
     Kernel {
         code: i32,
+        ext_ack: Option<String>,
         #[source]
         source: io::Error,
     },
@@ -29,12 +43,32 @@ pub enum TcError {
     InvalidRate,
 }
 
+impl From<NlError> for TcError {
+    fn from(err: NlError) -> Self {
+        match err {
+            NlError::Io(e) => Self::Io(e),
+            NlError::Overrun => Self::Overrun,
+            NlError::Malformed(msg) => Self::Malformed(msg),
+        }
+    }
+}
+
 impl TcError {
+    #[cfg(test)]
     pub(crate) fn from_errno(errno: i32) -> Self {
         let code = errno.abs();
         Self::Kernel {
             code,
+            ext_ack: None,
             source: io::Error::from_raw_os_error(code),
+        }
+    }
+
+    pub(crate) fn from_ext_ack(ack: ExtAck) -> Self {
+        Self::Kernel {
+            code: ack.errno,
+            ext_ack: ack.msg,
+            source: io::Error::from_raw_os_error(ack.errno),
         }
     }
 
@@ -84,5 +118,39 @@ mod tests {
             assert!(!other.is_missing_object());
             assert!(!other.is_not_found());
         }
+    }
+
+    #[test]
+    fn from_ext_ack_formats_with_and_without_message_and_maps_nl_error() {
+        let with_msg = TcError::from_ext_ack(ExtAck {
+            errno: libc::EINVAL,
+            offset: Some(16),
+            msg: Some("Specified qdisc kind is unknown".into()),
+        });
+        assert_eq!(
+            with_msg.to_string(),
+            format!(
+                "kernel netlink error (errno {}): Specified qdisc kind is unknown",
+                libc::EINVAL
+            )
+        );
+
+        let without_msg = TcError::from_ext_ack(ExtAck {
+            errno: libc::ENOENT,
+            offset: None,
+            msg: None,
+        });
+        assert!(without_msg.is_missing_object());
+        assert!(
+            without_msg
+                .to_string()
+                .contains(&format!("errno {}", libc::ENOENT))
+        );
+
+        assert!(matches!(TcError::from(NlError::Overrun), TcError::Overrun));
+        assert!(matches!(
+            TcError::from(NlError::Malformed("truncated")),
+            TcError::Malformed("truncated")
+        ));
     }
 }

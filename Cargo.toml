@@ -3,24 +3,26 @@ resolver = "2"
 members = [
     "crates/core",
     "crates/wildcard-dns",
+    "crates/nlink-core",
     "crates/nlink-tc",
     "crates/nlink-nft",
     "crates/qos-pool",
 ]
 
 [workspace.package]
-version = "0.1.7"
+version = "0.2.0"
 edition = "2024"
 authors = ["Alexey Sudachen <the@oldienki.xyz>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/oldienki/maxwell"
 
 [workspace.dependencies]
-nlink-nft = { path = "crates/nlink-nft", version = "0.1.7" }
-nlink-tc = { path = "crates/nlink-tc", version = "0.1.7" }
-qos-pool = { path = "crates/qos-pool", version = "0.1.7" }
-wildcard-dns = { path = "crates/wildcard-dns", version = "0.1.7" }
-core = { path = "crates/core", version = "0.1.7" }
+nlink-core = { path = "crates/nlink-core", version = "0.2.0" }
+nlink-nft = { path = "crates/nlink-nft", version = "0.2.0" }
+nlink-tc = { path = "crates/nlink-tc", version = "0.2.0" }
+qos-pool = { path = "crates/qos-pool", version = "0.2.0" }
+wildcard-dns = { path = "crates/wildcard-dns", version = "0.2.0" }
+core = { path = "crates/core", version = "0.2.0" }
 libc = "0.2"
 thiserror = "2.0"
 tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time", "macros"] }

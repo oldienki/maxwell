@@ -10,12 +10,12 @@ Linux Traffic Control (`tc`) shells out to `iproute2` binaries in many tools, ad
 - Install idempotent root `htb 1:` qdiscs (`RTM_NEWQDISC`).
 - Create or update HTB rate classes (`1:<class_id>`) with automatic leaf `fq_codel` qdiscs in a single batched `send()` syscall (`RTM_NEWTCLASS` + `RTM_NEWQDISC`).
 - Compute `iproute2`-exact `rtab`/`ctab` rate tables (`calc_cell_log`, `calc_xmittime`, `build_rtab`) and encode 64-bit rates (`TCA_HTB_RATE64` / `TCA_HTB_CEIL64`) above 34 Gbps.
-- Dump active HTB minor class IDs (`RTM_GETTCLASS`) and batch-delete obsolete classes in one netlink batch (`RTM_DELTCLASS`).
+- Dump active HTB minor class IDs (`RTM_GETTCLASS`) and batch-delete obsolete classes (`RTM_DELTCLASS`).
 - Stream real-time link and qdisc changes from `RTMGRP_LINK | RTMGRP_TC` multicast groups (`TcMonitor`).
 
 ## Architecture
 
-`nlink-tc` separates synchronous netlink binary serialization from async socket I/O and HTB math:
+`nlink-tc` builds on `nlink-core` for low-level Netlink framing, parsing, `ExtAck`, and async socket I/O, keeping `NETLINK_ROUTE` transactions and HTB math inside this crate:
 
 ```text
 +-----------------------------------------------------------------------+
@@ -23,19 +23,19 @@ Linux Traffic Control (`tc`) shells out to `iproute2` binaries in many tools, ad
 |                                                                       |
 |  +-----------------------------+    +------------------------------+  |
 |  |          TcSocket           |    |          TcMonitor           |  |
-|  |  AsyncFd<OwnedFd> + io_lock |    |  AsyncFd<OwnedFd> multicast  |  |
+|  |  AsyncNetlinkSocket+io_lock |    |  AsyncNetlinkSocket multicast|  |
 |  |  RTM_GETLINK / QDISC /      |    |  RTMGRP_LINK | RTMGRP_TC     |  |
 |  |  RTM_NEWTCLASS / DELTCLASS  |    |  ENOBUFS -> TcError::Overrun |  |
 |  +--------------+--------------+    +--------------+---------------+  |
 |                 |                                  |                  |
 |                 v                                  v                  |
 |  +-----------------------------+    +------------------------------+  |
-|  |            htb              |    |           netlink            |  |
+|  |            htb              |    |          nlink-core          |  |
 |  |  HtbClassSpec, TcHtbOpt,    |    |  NlMsgBuilder, NlMsgIter,    |  |
-|  |  rtab/ctab, RATE64/CEIL64   |    |  NlaIter, aligned NLA utils  |  |
+|  |  rtab/ctab, RATE64/CEIL64   |    |  NlaIter, ExtAck, AsyncFd    |  |
 |  +-----------------------------+    +------------------------------+  |
 |                                                                       |
-|  Error mapping: TcError (Io, Kernel{code}, Overrun, Malformed, ...)   |
+|  Error mapping: TcError (Io, Kernel{code, ext_ack}, Overrun, ...)     |
 +-----------------------------------------------------------------------+
                                     |
                           AF_NETLINK / NETLINK_ROUTE
@@ -49,12 +49,12 @@ Linux Traffic Control (`tc`) shells out to `iproute2` binaries in many tools, ad
 | :--- | :--- |
 | `socket` | `TcSocket` request/response client, `TcMonitor` event stream, `LinkInfo`, `TcEvent`, and `TcMsg`. |
 | `htb` | Kernel HTB binary structs (`TcHtbGlob`, `TcRatespec`, `TcHtbOpt`), `HtbClassSpec`, and `rtab`/`ctab` builders. |
-| `netlink` | Zero-copy netlink header/attribute builder (`NlMsgBuilder`) and iterators (`NlMsgIter`, `NlaIter`). |
-| `error` | `TcError` variants and `is_not_found()` helper (`ENOENT` / `ENODEV`). |
+| `error` | `TcError` variants (including decoded `ext_ack` strings) and `is_not_found()` helper (`ENOENT` / `ENODEV`). |
 
 ### Design Invariants
 
-- **Serialized request/ACK matching:** `TcSocket` guards each send/receive transaction with `io_lock: tokio::sync::Mutex<()>` so multi-message batches collect every `NLMSG_ERROR` ACK reliably.
+- **Serialized request/ACK matching:** `TcSocket` guards each send/receive transaction with `io_lock: tokio::sync::Mutex<()>`. It empties the receive queue before each request, and accepts only replies with the sequence numbers of that request.
+- **Chunked class deletion:** `delete_htb_classes_batch` sends up to 128 deletions per datagram, so the ACKs fit in the receive buffer. A kernel error does not stop the later datagrams.
 - **Kernel `sch_htb` compatibility:** Linux `sch_htb` does not implement `.change()` on the root qdisc; `ensure_htb_root` checks `has_htb_root` first and treats `EINVAL` on concurrent `htb 1:` creation as success if `has_htb_root` confirms `1:` exists.
 - **Full 16-bit non-default minor range:** `HtbClassSpec::class_id` and `dump_htb_classes` accept `1..=65534` (`0x0001..=0xFFFE`), leaving `0xFFFF` as the default unclassified minor.
 
@@ -64,7 +64,7 @@ Add `nlink-tc` and `tokio` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-nlink-tc = "0.1"
+nlink-tc = "0.2"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
@@ -89,8 +89,10 @@ async fn main() -> Result<(), TcError> {
         link.ifindex,
         HtbClassSpec {
             class_id: 100,
+            parent_class_id: None,
             rate_kbps: 10_000,
             ceil_kbps: 20_000,
+            burst_kb: None,
             mtu: link.mtu,
         },
     )
@@ -100,7 +102,7 @@ async fn main() -> Result<(), TcError> {
     let classes = sock.dump_htb_classes(link.ifindex).await?;
     println!("active HTB classes on {}: {:?}", link.name, classes);
 
-    // Batch-delete classes in a single send() call.
+    // Batch-delete classes.
     sock.delete_htb_classes_batch(link.ifindex, &classes).await?;
 
     // Subscribe to link and qdisc events.

@@ -1,0 +1,14 @@
+[package]
+name = "nlink-core"
+description = "Shared low-level Linux Netlink framing, parsing, ExtAck, and socket primitives"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+libc = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }

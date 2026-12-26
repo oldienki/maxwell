@@ -1,11 +1,11 @@
-//! Minimal, zero-dependency Netlink client for configuring Linux `nf_tables`
+//! Minimal async Netlink client for configuring Linux `nf_tables`
 //! tables, dynamic timeout sets, chains, and filtering/queue rules.
 
 mod nlmsg;
 mod proto;
 mod socket;
 
-use nlmsg::MsgBuilder;
+use nlmsg::{MsgBuilder, validate_ifname_pattern};
 use proto::*;
 pub use socket::{NftError, NftSocket};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -181,10 +181,14 @@ impl PacketField {
 /// High-level statement compiled into `nf_tables` VM expressions.
 #[derive(Debug, Clone)]
 pub enum Stmt {
+    /// Matches the input interface by its primary name, or by a prefix with a trailing `*`.
+    ///
+    /// The name or prefix holds 1 to 15 bytes. The kernel never matches an altname.
     MatchIifName {
         name: String,
         invert: bool,
     },
+    /// Matches the output interface. See [`Stmt::MatchIifName`] for the name rules.
     MatchOifName {
         name: String,
         invert: bool,
@@ -249,95 +253,97 @@ pub struct RuleSpec {
     pub stmts: Vec<Stmt>,
 }
 
-impl NftSocket {
-    /// Starts an atomic `NFNL_MSG_BATCH_BEGIN` ... `NFNL_MSG_BATCH_END` transaction.
-    pub fn batch(&mut self) -> NftBatch<'_> {
-        let mut msg = MsgBuilder::new();
-        let min_seq = self.next_seq();
-        let start = msg.begin_nfmsg(
-            NFNL_MSG_BATCH_BEGIN,
-            NLM_F_REQUEST,
-            min_seq,
-            0,
-            NFNL_SUBSYS_NFTABLES,
-        );
-        msg.end_msg(start);
-
-        NftBatch {
-            sock: self,
-            msg,
-            min_seq,
-            set_id_counter: 1,
-            last_inner_msg: None,
-        }
-    }
-}
-
-/// Atomic batch transaction builder for `nf_tables`.
-pub struct NftBatch<'a> {
-    sock: &'a mut NftSocket,
+/// Detached atomic batch transaction builder for `nf_tables` (`Send + 'static`).
+///
+/// Build a batch offline with [`NftBatch::new`] and submit it with [`NftSocket::commit`].
+pub struct NftBatch {
     msg: MsgBuilder,
-    min_seq: u32,
+    msg_offsets: Vec<usize>,
     set_id_counter: u32,
     last_inner_msg: Option<(usize, u32)>,
 }
 
-impl<'a> NftBatch<'a> {
+impl Default for NftBatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NftBatch {
+    /// Starts an empty atomic `NFNL_MSG_BATCH_BEGIN` ... `NFNL_MSG_BATCH_END` transaction.
+    pub fn new() -> Self {
+        let mut batch = Self {
+            msg: MsgBuilder::new(),
+            msg_offsets: Vec::new(),
+            set_id_counter: 1,
+            last_inner_msg: None,
+        };
+        let (start, _) =
+            batch.begin_msg(NFNL_MSG_BATCH_BEGIN, NLM_F_REQUEST, 0, NFNL_SUBSYS_NFTABLES);
+        batch.msg.end_msg(start);
+        batch
+    }
+
+    /// Returns `true` if no inner `nf_tables` operations have been added to this batch.
+    pub fn is_empty(&self) -> bool {
+        self.last_inner_msg.is_none()
+    }
+
+    /// Number of Netlink sequence numbers consumed by this batch (including `BATCH_END`).
+    pub(crate) fn seq_count(&self) -> u32 {
+        (self.msg_offsets.len() + 1) as u32
+    }
+
+    fn begin_msg(&mut self, msg_type: u16, flags: u16, family: u8, res_id: u16) -> (usize, u32) {
+        let rel_idx = self.msg_offsets.len() as u32;
+        let start = self.msg.begin_nfmsg(msg_type, flags, 0, family, res_id);
+        self.msg_offsets.push(start);
+        (start, rel_idx)
+    }
+
     fn alloc_set_id(&mut self) -> u32 {
         let id = self.set_id_counter;
         self.set_id_counter += 1;
         id
     }
 
-    fn record_inner_msg(&mut self, start: usize, seq: u32) {
-        self.last_inner_msg = Some((start, seq));
+    fn record_inner_msg(&mut self, start: usize, rel_idx: u32) {
+        self.last_inner_msg = Some((start, rel_idx));
     }
 
     pub fn add_table(&mut self, family: Family, name: &str) -> &mut Self {
-        let seq = self.sock.next_seq();
         let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWTABLE;
-        let s = self
-            .msg
-            .begin_nfmsg(t, NLM_F_REQUEST | NLM_F_CREATE, seq, family.as_u8(), 0);
+        let (s, idx) = self.begin_msg(t, NLM_F_REQUEST | NLM_F_CREATE, family.as_u8(), 0);
         self.msg.put_str(NFTA_TABLE_NAME, name);
         self.msg.end_msg(s);
-        self.record_inner_msg(s, seq);
+        self.record_inner_msg(s, idx);
         self
     }
 
     pub fn del_table(&mut self, family: Family, name: &str) -> &mut Self {
-        let seq = self.sock.next_seq();
         let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELTABLE;
-        let s = self
-            .msg
-            .begin_nfmsg(t, NLM_F_REQUEST, seq, family.as_u8(), 0);
+        let (s, idx) = self.begin_msg(t, NLM_F_REQUEST, family.as_u8(), 0);
         self.msg.put_str(NFTA_TABLE_NAME, name);
         self.msg.end_msg(s);
-        self.record_inner_msg(s, seq);
+        self.record_inner_msg(s, idx);
         self
     }
 
     /// Enqueues an idempotent `NFT_MSG_DESTROYTABLE` (`ENOENT`-safe on Linux >= 6.3).
     pub fn destroy_table(&mut self, family: Family, name: &str) -> &mut Self {
-        let seq = self.sock.next_seq();
         let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DESTROYTABLE;
-        let s = self
-            .msg
-            .begin_nfmsg(t, NLM_F_REQUEST, seq, family.as_u8(), 0);
+        let (s, idx) = self.begin_msg(t, NLM_F_REQUEST, family.as_u8(), 0);
         self.msg.put_str(NFTA_TABLE_NAME, name);
         self.msg.end_msg(s);
-        self.record_inner_msg(s, seq);
+        self.record_inner_msg(s, idx);
         self
     }
 
     pub fn add_set(&mut self, family: Family, table: &str, spec: &SetSpec) -> &mut Self {
-        let seq = self.sock.next_seq();
         let set_id = self.alloc_set_id();
 
         let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWSET;
-        let s = self
-            .msg
-            .begin_nfmsg(t, NLM_F_REQUEST | NLM_F_CREATE, seq, family.as_u8(), 0);
+        let (s, idx) = self.begin_msg(t, NLM_F_REQUEST | NLM_F_CREATE, family.as_u8(), 0);
         self.msg.put_str(NFTA_SET_TABLE, table);
         self.msg.put_str(NFTA_SET_NAME, &spec.name);
         self.msg.put_u32_be(NFTA_SET_ID, set_id);
@@ -388,16 +394,13 @@ impl<'a> NftBatch<'a> {
         }
 
         self.msg.end_msg(s);
-        self.record_inner_msg(s, seq);
+        self.record_inner_msg(s, idx);
         self
     }
 
     pub fn add_chain(&mut self, family: Family, table: &str, spec: &ChainSpec) -> &mut Self {
-        let seq = self.sock.next_seq();
         let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWCHAIN;
-        let s = self
-            .msg
-            .begin_nfmsg(t, NLM_F_REQUEST | NLM_F_CREATE, seq, family.as_u8(), 0);
+        let (s, idx) = self.begin_msg(t, NLM_F_REQUEST | NLM_F_CREATE, family.as_u8(), 0);
         self.msg.put_str(NFTA_CHAIN_TABLE, table);
         self.msg.put_str(NFTA_CHAIN_NAME, &spec.name);
         self.msg.put_str(NFTA_CHAIN_TYPE, "filter");
@@ -417,7 +420,7 @@ impl<'a> NftBatch<'a> {
         self.msg.end_nested(hook);
 
         self.msg.end_msg(s);
-        self.record_inner_msg(s, seq);
+        self.record_inner_msg(s, idx);
         self
     }
 
@@ -428,83 +431,65 @@ impl<'a> NftBatch<'a> {
         table: &str,
         spec: &PlainChainSpec,
     ) -> &mut Self {
-        let seq = self.sock.next_seq();
         let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWCHAIN;
-        let s = self
-            .msg
-            .begin_nfmsg(t, NLM_F_REQUEST | NLM_F_CREATE, seq, family.as_u8(), 0);
+        let (s, idx) = self.begin_msg(t, NLM_F_REQUEST | NLM_F_CREATE, family.as_u8(), 0);
         self.msg.put_str(NFTA_CHAIN_TABLE, table);
         self.msg.put_str(NFTA_CHAIN_NAME, &spec.name);
         self.msg.end_msg(s);
-        self.record_inner_msg(s, seq);
+        self.record_inner_msg(s, idx);
         self
     }
 
     pub fn del_chain(&mut self, family: Family, table: &str, chain: &str) -> &mut Self {
-        let seq = self.sock.next_seq();
         let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELCHAIN;
-        let s = self
-            .msg
-            .begin_nfmsg(t, NLM_F_REQUEST, seq, family.as_u8(), 0);
+        let (s, idx) = self.begin_msg(t, NLM_F_REQUEST, family.as_u8(), 0);
         self.msg.put_str(NFTA_CHAIN_TABLE, table);
         self.msg.put_str(NFTA_CHAIN_NAME, chain);
         self.msg.end_msg(s);
-        self.record_inner_msg(s, seq);
+        self.record_inner_msg(s, idx);
         self
     }
 
     /// Enqueues an idempotent `NFT_MSG_DESTROYCHAIN` (`ENOENT`-safe on Linux >= 6.3).
     pub fn destroy_chain(&mut self, family: Family, table: &str, chain: &str) -> &mut Self {
-        let seq = self.sock.next_seq();
         let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DESTROYCHAIN;
-        let s = self
-            .msg
-            .begin_nfmsg(t, NLM_F_REQUEST, seq, family.as_u8(), 0);
+        let (s, idx) = self.begin_msg(t, NLM_F_REQUEST, family.as_u8(), 0);
         self.msg.put_str(NFTA_CHAIN_TABLE, table);
         self.msg.put_str(NFTA_CHAIN_NAME, chain);
         self.msg.end_msg(s);
-        self.record_inner_msg(s, seq);
+        self.record_inner_msg(s, idx);
         self
     }
 
     /// Flushes all rules inside `chain` via `NFT_MSG_DELRULE`.
     pub fn flush_chain_rules(&mut self, family: Family, table: &str, chain: &str) -> &mut Self {
-        let seq = self.sock.next_seq();
         let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELRULE;
-        let s = self
-            .msg
-            .begin_nfmsg(t, NLM_F_REQUEST, seq, family.as_u8(), 0);
+        let (s, idx) = self.begin_msg(t, NLM_F_REQUEST, family.as_u8(), 0);
         self.msg.put_str(NFTA_RULE_TABLE, table);
         self.msg.put_str(NFTA_RULE_CHAIN, chain);
         self.msg.end_msg(s);
-        self.record_inner_msg(s, seq);
+        self.record_inner_msg(s, idx);
         self
     }
 
     pub fn del_set(&mut self, family: Family, table: &str, set: &str) -> &mut Self {
-        let seq = self.sock.next_seq();
         let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELSET;
-        let s = self
-            .msg
-            .begin_nfmsg(t, NLM_F_REQUEST, seq, family.as_u8(), 0);
+        let (s, idx) = self.begin_msg(t, NLM_F_REQUEST, family.as_u8(), 0);
         self.msg.put_str(NFTA_SET_TABLE, table);
         self.msg.put_str(NFTA_SET_NAME, set);
         self.msg.end_msg(s);
-        self.record_inner_msg(s, seq);
+        self.record_inner_msg(s, idx);
         self
     }
 
     /// Enqueues an idempotent `NFT_MSG_DESTROYSET` (`ENOENT`-safe on Linux >= 6.3).
     pub fn destroy_set(&mut self, family: Family, table: &str, set: &str) -> &mut Self {
-        let seq = self.sock.next_seq();
         let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DESTROYSET;
-        let s = self
-            .msg
-            .begin_nfmsg(t, NLM_F_REQUEST, seq, family.as_u8(), 0);
+        let (s, idx) = self.begin_msg(t, NLM_F_REQUEST, family.as_u8(), 0);
         self.msg.put_str(NFTA_SET_TABLE, table);
         self.msg.put_str(NFTA_SET_NAME, set);
         self.msg.end_msg(s);
-        self.record_inner_msg(s, seq);
+        self.record_inner_msg(s, idx);
         self
     }
 
@@ -513,15 +498,12 @@ impl<'a> NftBatch<'a> {
     /// With elements added in the same batch, the set changes atomically: no packet sees it
     /// empty.
     pub fn flush_set(&mut self, family: Family, table: &str, set: &str) -> &mut Self {
-        let seq = self.sock.next_seq();
         let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELSETELEM;
-        let s = self
-            .msg
-            .begin_nfmsg(t, NLM_F_REQUEST, seq, family.as_u8(), 0);
+        let (s, idx) = self.begin_msg(t, NLM_F_REQUEST, family.as_u8(), 0);
         self.msg.put_str(NFTA_SET_ELEM_LIST_TABLE, table);
         self.msg.put_str(NFTA_SET_ELEM_LIST_SET, set);
         self.msg.end_msg(s);
-        self.record_inner_msg(s, seq);
+        self.record_inner_msg(s, idx);
         self
     }
 
@@ -535,12 +517,10 @@ impl<'a> NftBatch<'a> {
     ) -> Result<&mut Self, NftError> {
         let encoded = encode_interval_elems(intervals)?;
         for chunk in encoded.chunks(256) {
-            let seq = self.sock.next_seq();
             let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWSETELEM;
-            let s = self.msg.begin_nfmsg(
+            let (s, idx) = self.begin_msg(
                 t,
                 NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE,
-                seq,
                 family.as_u8(),
                 0,
             );
@@ -561,7 +541,7 @@ impl<'a> NftBatch<'a> {
             }
             self.msg.end_nested(list);
             self.msg.end_msg(s);
-            self.record_inner_msg(s, seq);
+            self.record_inner_msg(s, idx);
         }
         Ok(self)
     }
@@ -574,12 +554,10 @@ impl<'a> NftBatch<'a> {
         key: &KeyValue,
         timeout: Option<Duration>,
     ) -> &mut Self {
-        let seq = self.sock.next_seq();
         let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWSETELEM;
-        let s = self.msg.begin_nfmsg(
+        let (s, idx) = self.begin_msg(
             t,
             NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE,
-            seq,
             family.as_u8(),
             0,
         );
@@ -603,7 +581,7 @@ impl<'a> NftBatch<'a> {
         self.msg.end_nested(elem);
         self.msg.end_nested(list);
         self.msg.end_msg(s);
-        self.record_inner_msg(s, seq);
+        self.record_inner_msg(s, idx);
         self
     }
 
@@ -614,11 +592,8 @@ impl<'a> NftBatch<'a> {
         set: &str,
         key: &KeyValue,
     ) -> &mut Self {
-        let seq = self.sock.next_seq();
         let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELSETELEM;
-        let s = self
-            .msg
-            .begin_nfmsg(t, NLM_F_REQUEST, seq, family.as_u8(), 0);
+        let (s, idx) = self.begin_msg(t, NLM_F_REQUEST, family.as_u8(), 0);
         self.msg.put_str(NFTA_SET_ELEM_LIST_TABLE, table);
         self.msg.put_str(NFTA_SET_ELEM_LIST_SET, set);
 
@@ -632,22 +607,21 @@ impl<'a> NftBatch<'a> {
         self.msg.end_nested(elem);
         self.msg.end_nested(list);
         self.msg.end_msg(s);
-        self.record_inner_msg(s, seq);
+        self.record_inner_msg(s, idx);
         self
     }
 
-    /// Creates an anonymous constant set (`__set%d`) inside the batch and returns its name.
-    fn add_anon_proto_set(&mut self, family: Family, table: &str, protos: &[u8]) -> String {
+    /// Creates an anonymous constant set inside the batch and returns its batch-local ID.
+    ///
+    /// The kernel expands [`ANON_SET_NAME`] to a free name, so later messages of the batch
+    /// find the set by this ID.
+    fn add_anon_proto_set(&mut self, family: Family, table: &str, protos: &[u8]) -> u32 {
         let set_id = self.alloc_set_id();
-        let name = format!("__set{set_id}");
 
-        let seq = self.sock.next_seq();
         let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWSET;
-        let s = self
-            .msg
-            .begin_nfmsg(t, NLM_F_REQUEST | NLM_F_CREATE, seq, family.as_u8(), 0);
+        let (s, _) = self.begin_msg(t, NLM_F_REQUEST | NLM_F_CREATE, family.as_u8(), 0);
         self.msg.put_str(NFTA_SET_TABLE, table);
-        self.msg.put_str(NFTA_SET_NAME, &name);
+        self.msg.put_str(NFTA_SET_NAME, ANON_SET_NAME);
         self.msg.put_u32_be(NFTA_SET_ID, set_id);
         self.msg
             .put_u32_be(NFTA_SET_FLAGS, NFT_SET_ANONYMOUS | NFT_SET_CONSTANT);
@@ -655,17 +629,10 @@ impl<'a> NftBatch<'a> {
         self.msg.put_u32_be(NFTA_SET_KEY_LEN, 1);
         self.msg.end_msg(s);
 
-        let seq_elem = self.sock.next_seq();
         let te = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWSETELEM;
-        let se = self.msg.begin_nfmsg(
-            te,
-            NLM_F_REQUEST | NLM_F_CREATE,
-            seq_elem,
-            family.as_u8(),
-            0,
-        );
+        let (se, _) = self.begin_msg(te, NLM_F_REQUEST | NLM_F_CREATE, family.as_u8(), 0);
         self.msg.put_str(NFTA_SET_ELEM_LIST_TABLE, table);
-        self.msg.put_str(NFTA_SET_ELEM_LIST_SET, &name);
+        self.msg.put_str(NFTA_SET_ELEM_LIST_SET, ANON_SET_NAME);
         self.msg.put_u32_be(NFTA_SET_ELEM_LIST_SET_ID, set_id);
         let list = self.msg.begin_nested(NFTA_SET_ELEM_LIST_ELEMENTS);
         for &p in protos {
@@ -678,16 +645,29 @@ impl<'a> NftBatch<'a> {
         self.msg.end_nested(list);
         self.msg.end_msg(se);
 
-        name
+        set_id
     }
 
+    /// Appends a rule to `chain`.
+    ///
+    /// # Errors
+    ///
+    /// [`NftError::InvalidSpec`] when an interface name in `rule` is not valid. The batch does
+    /// not contain the rejected rule. Discard the batch, unless the ruleset is correct without it.
     pub fn add_rule(
         &mut self,
         family: Family,
         table: &str,
         chain: &str,
         rule: &RuleSpec,
-    ) -> &mut Self {
+    ) -> Result<&mut Self, NftError> {
+        // Validate first, so that an error leaves the batch unchanged.
+        for stmt in &rule.stmts {
+            if let Stmt::MatchIifName { name, .. } | Stmt::MatchOifName { name, .. } = stmt {
+                validate_ifname_pattern(name)?;
+            }
+        }
+
         // Pre-create any anonymous sets required by statements in this rule
         let mut anon_sets = Vec::new();
         for stmt in &rule.stmts {
@@ -696,12 +676,10 @@ impl<'a> NftBatch<'a> {
             }
         }
 
-        let seq = self.sock.next_seq();
         let t = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWRULE;
-        let s = self.msg.begin_nfmsg(
+        let (s, idx) = self.begin_msg(
             t,
             NLM_F_REQUEST | NLM_F_CREATE | NLM_F_APPEND,
-            seq,
             family.as_u8(),
             0,
         );
@@ -715,18 +693,21 @@ impl<'a> NftBatch<'a> {
         }
         self.msg.end_nested(exprs);
         self.msg.end_msg(s);
-        self.record_inner_msg(s, seq);
-        self
+        self.record_inner_msg(s, idx);
+        Ok(self)
     }
 
-    fn finish_bytes(mut self) -> (&'a mut NftSocket, Vec<u8>, Option<u32>) {
-        let ack_seq = if let Some((start, seq)) = self.last_inner_msg {
+    pub(crate) fn finish_bytes(mut self, base_seq: u32) -> (Vec<u8>, u32, Option<u32>) {
+        for (i, &start) in self.msg_offsets.iter().enumerate() {
+            self.msg.set_seq(start, base_seq.wrapping_add(i as u32));
+        }
+        let ack_seq = if let Some((start, rel_idx)) = self.last_inner_msg {
             self.msg.set_flags(start, NLM_F_ACK);
-            Some(seq)
+            Some(base_seq.wrapping_add(rel_idx))
         } else {
             None
         };
-        let end_seq = self.sock.next_seq();
+        let end_seq = base_seq.wrapping_add(self.msg_offsets.len() as u32);
         let end = self.msg.begin_nfmsg(
             NFNL_MSG_BATCH_END,
             NLM_F_REQUEST,
@@ -735,17 +716,7 @@ impl<'a> NftBatch<'a> {
             NFNL_SUBSYS_NFTABLES,
         );
         self.msg.end_msg(end);
-        (self.sock, self.msg.into_bytes(), ack_seq)
-    }
-
-    /// Commits the atomic batch to the kernel and waits for `NLMSG_ERROR` ACK / `NETLINK_EXT_ACK`.
-    pub fn commit(self) -> Result<(), NftError> {
-        let min_seq = self.min_seq;
-        let (sock, bytes, ack_seq) = self.finish_bytes();
-        let Some(ack_seq) = ack_seq else {
-            return Ok(());
-        };
-        sock.send_and_recv_acks(&bytes, min_seq, ack_seq)
+        (self.msg.into_bytes(), base_seq, ack_seq)
     }
 }
 
@@ -758,7 +729,7 @@ fn emit_expr<F: FnOnce(&mut MsgBuilder)>(msg: &mut MsgBuilder, name: &str, f: F)
     msg.end_nested(elem);
 }
 
-fn emit_stmt<I: Iterator<Item = String>>(msg: &mut MsgBuilder, stmt: &Stmt, anon_sets: &mut I) {
+fn emit_stmt<I: Iterator<Item = u32>>(msg: &mut MsgBuilder, stmt: &Stmt, anon_sets: &mut I) {
     match stmt {
         Stmt::MatchIifName { name, invert } => {
             emit_expr(msg, "meta", |m| {
@@ -813,7 +784,7 @@ fn emit_stmt<I: Iterator<Item = String>>(msg: &mut MsgBuilder, stmt: &Stmt, anon
             });
         }
         Stmt::MatchL4ProtoSet(_) => {
-            let set_name = anon_sets
+            let set_id = anon_sets
                 .next()
                 .expect("missing pre-allocated anonymous set for MatchL4ProtoSet");
             emit_expr(msg, "meta", |m| {
@@ -821,8 +792,9 @@ fn emit_stmt<I: Iterator<Item = String>>(msg: &mut MsgBuilder, stmt: &Stmt, anon
                 m.put_u32_be(NFTA_META_DREG, NFT_REG32_00);
             });
             emit_expr(msg, "lookup", |m| {
-                m.put_str(NFTA_LOOKUP_SET, &set_name);
+                m.put_str(NFTA_LOOKUP_SET, ANON_SET_NAME);
                 m.put_u32_be(NFTA_LOOKUP_SREG, NFT_REG32_00);
+                m.put_u32_be(NFTA_LOOKUP_SET_ID, set_id);
             });
         }
         Stmt::LookupSet { fields, set_name } => {
@@ -1353,8 +1325,7 @@ mod tests {
 
     #[test]
     fn happy_path_destroy_table_and_new_stmt_wire_bytes() {
-        let mut sock = NftSocket::open().expect("open netfilter socket");
-        let mut batch = sock.batch();
+        let mut batch = NftBatch::new();
         batch.destroy_table(Family::Inet, "k4dpi");
         batch.add_table(Family::Inet, "k4dpi");
         batch.add_chain(
@@ -1367,23 +1338,25 @@ mod tests {
                 policy_accept: true,
             },
         );
-        batch.add_rule(
-            Family::Inet,
-            "k4dpi",
-            "forward",
-            &RuleSpec {
-                stmts: vec![
-                    Stmt::RejectTcpReset,
-                    Stmt::CopyMetaMarkToCtMark { mask: 0xFFFF_0000 },
-                    Stmt::CtMarkClassToPriority {
-                        class_mask: 0x3FFF_0000,
-                        class_shift: 16,
-                        major: 1,
-                    },
-                ],
-            },
-        );
-        let (_sock, bytes, ack_seq) = batch.finish_bytes();
+        batch
+            .add_rule(
+                Family::Inet,
+                "k4dpi",
+                "forward",
+                &RuleSpec {
+                    stmts: vec![
+                        Stmt::RejectTcpReset,
+                        Stmt::CopyMetaMarkToCtMark { mask: 0xFFFF_0000 },
+                        Stmt::CtMarkClassToPriority {
+                            class_mask: 0x3FFF_0000,
+                            class_shift: 16,
+                            major: 1,
+                        },
+                    ],
+                },
+            )
+            .expect("valid rule");
+        let (bytes, _min_seq, ack_seq) = batch.finish_bytes(1);
         let ack_seq = ack_seq.expect("expected inner ack seq");
         let msgs = parse_nlmsgs(&bytes);
         assert_eq!(msgs.len(), 6);
@@ -1501,10 +1474,7 @@ mod tests {
             &mut empty_anon,
         );
         assert!(msg_zero_mask.into_bytes().is_empty());
-
-        let mut sock = NftSocket::open().expect("open netfilter socket");
-        let empty_batch = sock.batch();
-        assert!(empty_batch.commit().is_ok());
+        assert!(NftBatch::new().is_empty());
     }
 
     #[test]
@@ -1538,11 +1508,10 @@ mod tests {
 
     #[test]
     fn happy_path_flush_set_wire_bytes_name_no_element() {
-        let mut sock = NftSocket::open().expect("open netfilter socket");
-        let mut batch = sock.batch();
+        let mut batch = NftBatch::new();
         batch.flush_set(Family::Inet, "k4dpi", "st_prof_0");
 
-        let (_sock, bytes, _) = batch.finish_bytes();
+        let (bytes, _, _) = batch.finish_bytes(1);
         let msgs = parse_nlmsgs(&bytes);
         // Batch begin, the message, batch end.
         assert_eq!(msgs.len(), 3);
@@ -1556,8 +1525,7 @@ mod tests {
 
     #[test]
     fn happy_path_interval_sets_plain_chain_and_static_stmts_wire_bytes() {
-        let mut sock = NftSocket::open().expect("open netfilter socket");
-        let mut batch = sock.batch();
+        let mut batch = NftBatch::new();
         batch.add_table(Family::Inet, "k4dpi");
         batch.add_plain_chain(
             Family::Inet,
@@ -1589,28 +1557,30 @@ mod tests {
                 )],
             )
             .unwrap();
-        batch.add_rule(
-            Family::Inet,
-            "k4dpi",
-            "static_rules",
-            &RuleSpec {
-                stmts: vec![
-                    Stmt::MatchNfProto(10),
-                    Stmt::MatchCtPacketsLte(5),
-                    Stmt::Counter,
-                    Stmt::RejectIcmpUnreach,
-                    Stmt::Jump { chain: "c1".into() },
-                    Stmt::Goto { chain: "c2".into() },
-                ],
-            },
-        );
+        batch
+            .add_rule(
+                Family::Inet,
+                "k4dpi",
+                "static_rules",
+                &RuleSpec {
+                    stmts: vec![
+                        Stmt::MatchNfProto(10),
+                        Stmt::MatchCtPacketsLte(5),
+                        Stmt::Counter,
+                        Stmt::RejectIcmpUnreach,
+                        Stmt::Jump { chain: "c1".into() },
+                        Stmt::Goto { chain: "c2".into() },
+                    ],
+                },
+            )
+            .expect("valid rule");
         batch.flush_chain_rules(Family::Inet, "k4dpi", "static_rules");
         batch.destroy_chain(Family::Inet, "k4dpi", "static_rules");
         batch.del_chain(Family::Inet, "k4dpi", "static_rules");
         batch.destroy_set(Family::Inet, "k4dpi", "st_ips");
         batch.del_set(Family::Inet, "k4dpi", "st_ips");
 
-        let (_sock, bytes, _) = batch.finish_bytes();
+        let (bytes, _, _) = batch.finish_bytes(1);
         let msgs = parse_nlmsgs(&bytes);
         assert_eq!(msgs[2].0, (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWCHAIN);
         let chain_attrs = parse_nlattrs(&msgs[2].3[4..]);
@@ -1730,28 +1700,59 @@ mod tests {
     }
 
     #[test]
-    fn happy_path_wildcard_ifname_stmt_wire_bytes() {
-        let mut sock = NftSocket::open().expect("open netfilter socket");
-        let mut batch = sock.batch();
-        batch.add_rule(
-            Family::Inet,
-            "k4dpi",
-            "forward",
-            &RuleSpec {
-                stmts: vec![
-                    Stmt::MatchIifName {
-                        name: "br-lan.*".into(),
-                        invert: false,
-                    },
-                    Stmt::MatchOifName {
-                        name: "eth1".into(),
-                        invert: false,
-                    },
-                    Stmt::Accept,
-                ],
+    fn negative_add_rule_with_invalid_ifname_leaves_batch_unchanged() {
+        let name = || "enterprise-wan-uplink".to_string();
+        for stmt in [
+            Stmt::MatchIifName {
+                name: name(),
+                invert: false,
             },
-        );
-        let (_sock, bytes, _) = batch.finish_bytes();
+            Stmt::MatchOifName {
+                name: name(),
+                invert: true,
+            },
+        ] {
+            let rule = RuleSpec {
+                stmts: vec![Stmt::MatchL4ProtoSet(vec![6, 17]), stmt, Stmt::Drop],
+            };
+            let mut batch = NftBatch::new();
+            batch.add_table(Family::Inet, "t");
+            assert!(matches!(
+                batch.add_rule(Family::Inet, "t", "c", &rule),
+                Err(NftError::InvalidSpec(_))
+            ));
+
+            let mut untouched = NftBatch::new();
+            untouched.add_table(Family::Inet, "t");
+            assert_eq!(batch.set_id_counter, untouched.set_id_counter);
+            assert_eq!(batch.finish_bytes(1), untouched.finish_bytes(1));
+        }
+    }
+
+    #[test]
+    fn happy_path_wildcard_ifname_stmt_wire_bytes() {
+        let mut batch = NftBatch::new();
+        batch
+            .add_rule(
+                Family::Inet,
+                "k4dpi",
+                "forward",
+                &RuleSpec {
+                    stmts: vec![
+                        Stmt::MatchIifName {
+                            name: "br-lan.*".into(),
+                            invert: false,
+                        },
+                        Stmt::MatchOifName {
+                            name: "eth1".into(),
+                            invert: false,
+                        },
+                        Stmt::Accept,
+                    ],
+                },
+            )
+            .expect("valid rule");
+        let (bytes, _, _) = batch.finish_bytes(1);
         let msgs = parse_nlmsgs(&bytes);
         let exprs = parse_rule_exprs(msgs[1].3);
         let cmp0_data = exprs[1]
@@ -1775,23 +1776,24 @@ mod tests {
 
     #[test]
     fn happy_path_queue_by_hash_stmt_wire_bytes() {
-        let mut sock = NftSocket::open().expect("open netfilter socket");
-        let mut batch = sock.batch();
-        batch.add_rule(
-            Family::Inet,
-            "k4dpi",
-            "forward",
-            &RuleSpec {
-                stmts: vec![Stmt::QueueByHash {
-                    field: PacketField::Ipv4Src,
-                    num: 10,
-                    total: 4,
-                    seed: 0x1234_5678,
-                    bypass: true,
-                }],
-            },
-        );
-        let (_sock, bytes, _) = batch.finish_bytes();
+        let mut batch = NftBatch::new();
+        batch
+            .add_rule(
+                Family::Inet,
+                "k4dpi",
+                "forward",
+                &RuleSpec {
+                    stmts: vec![Stmt::QueueByHash {
+                        field: PacketField::Ipv4Src,
+                        num: 10,
+                        total: 4,
+                        seed: 0x1234_5678,
+                        bypass: true,
+                    }],
+                },
+            )
+            .expect("valid rule");
+        let (bytes, _, _) = batch.finish_bytes(1);
         let msgs = parse_nlmsgs(&bytes);
         let exprs = parse_rule_exprs(msgs[1].3);
         assert_eq!(exprs.len(), 3);
@@ -1826,5 +1828,57 @@ mod tests {
             .find(|(k, _)| *k == NFTA_QUEUE_FLAGS)
             .map(|(_, v)| u16::from_be_bytes(v.as_slice().try_into().unwrap()));
         assert_eq!(q_flags, Some(NFT_QUEUE_FLAG_BYPASS));
+    }
+
+    #[test]
+    fn detached_batch_seq_patching_and_wraparound_triad() {
+        // Happy path: multi-message batch including MatchL4ProtoSet (2 anon set msgs + rule msg).
+        let mut batch = NftBatch::new();
+        assert!(batch.is_empty());
+        batch.add_table(Family::Inet, "t");
+        batch
+            .add_rule(
+                Family::Inet,
+                "t",
+                "c",
+                &RuleSpec {
+                    stmts: vec![Stmt::MatchL4ProtoSet(vec![6, 17]), Stmt::Accept],
+                },
+            )
+            .expect("valid rule");
+        assert!(!batch.is_empty());
+        // BATCH_BEGIN + add_table + anon NEWSET + anon NEWSETELEM + NEWRULE + BATCH_END = 6.
+        assert_eq!(batch.seq_count(), 6);
+
+        let (bytes, min_seq, ack_seq) = batch.finish_bytes(10);
+        assert_eq!(min_seq, 10);
+        assert_eq!(ack_seq, Some(14));
+        let msgs = parse_nlmsgs(&bytes);
+        assert_eq!(msgs.len(), 6);
+        let seqs: Vec<u32> = msgs.iter().map(|m| m.2).collect();
+        assert_eq!(seqs, vec![10, 11, 12, 13, 14, 15]);
+        assert_ne!(msgs[4].1 & NLM_F_ACK, 0);
+        assert_eq!(msgs[5].0, NFNL_MSG_BATCH_END);
+
+        // Edge case: u32::MAX wrap-around and multi-chunk add_interval_elems (> 128 intervals).
+        let intervals: Vec<(KeyValue, KeyValue)> = (0u32..140)
+            .map(|i| {
+                let ip = Ipv4Addr::from(0x0A00_0000u32 + i * 2);
+                (KeyValue::Ipv4(ip), KeyValue::Ipv4(ip))
+            })
+            .collect();
+        let mut wrap_batch = NftBatch::new();
+        wrap_batch
+            .add_interval_elems(Family::Inet, "t", "s", &intervals)
+            .expect("valid disjoint intervals");
+        // 140 intervals => 280 encoded elems => 2 chunks => BATCH_BEGIN + 2 + BATCH_END = 4 msgs.
+        assert_eq!(wrap_batch.seq_count(), 4);
+        let (wrap_bytes, wrap_min, wrap_ack) = wrap_batch.finish_bytes(u32::MAX - 1);
+        assert_eq!(wrap_min, u32::MAX - 1);
+        assert_eq!(wrap_ack, Some(0));
+        let wrap_msgs = parse_nlmsgs(&wrap_bytes);
+        let wrap_seqs: Vec<u32> = wrap_msgs.iter().map(|m| m.2).collect();
+        assert_eq!(wrap_seqs, vec![u32::MAX - 1, u32::MAX, 0, 1]);
+        assert_ne!(wrap_msgs[2].1 & NLM_F_ACK, 0);
     }
 }

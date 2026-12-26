@@ -1,4 +1,5 @@
 use crate::error::TcError;
+use nlink_core::NetlinkPod;
 pub const TC_H_ROOT: u32 = 0xFFFF_FFFF;
 pub const TC_H_MAJOR_1: u32 = 0x0001_0000;
 pub const TC_LINKLAYER_ETHERNET: u8 = 1;
@@ -26,6 +27,10 @@ pub struct TcHtbGlob {
     pub direct_pkts: u32,
 }
 
+// SAFETY: 5 `u32` fields fill all 20 bytes.
+unsafe impl NetlinkPod for TcHtbGlob {}
+const _: () = assert!(size_of::<TcHtbGlob>() == 20);
+
 impl TcHtbGlob {
     pub const fn new(default_minor: u16) -> Self {
         Self {
@@ -49,6 +54,10 @@ pub struct TcRatespec {
     pub rate: u32,
 }
 
+// SAFETY: the fields `u8, u8, u16, i16, u16, u32` fill all 12 bytes.
+unsafe impl NetlinkPod for TcRatespec {}
+const _: () = assert!(size_of::<TcRatespec>() == 12);
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcHtbOpt {
@@ -60,6 +69,10 @@ pub struct TcHtbOpt {
     pub level: u32,
     pub prio: u32,
 }
+
+// SAFETY: 2 `TcRatespec` and 5 `u32` fields fill all 44 bytes.
+unsafe impl NetlinkPod for TcHtbOpt {}
+const _: () = assert!(size_of::<TcHtbOpt>() == 44);
 
 /// Parameters for creating or updating HTB class `1:<class_id>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

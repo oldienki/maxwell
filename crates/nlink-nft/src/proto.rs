@@ -1,24 +1,11 @@
 //! Kernel UAPI constants for `NETLINK_NETFILTER` and `nf_tables`.
 
 // Netlink & NFNL base constants
+pub use nlink_core::consts::{
+    NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, NLM_F_REPLACE, NLM_F_REQUEST, NLMSG_ERROR,
+};
+
 pub const NETLINK_NETFILTER: i32 = 12;
-pub const NETLINK_EXT_ACK: i32 = 11;
-pub const NETLINK_CAP_ACK: i32 = 10;
-
-pub const NLMSG_ERROR: u16 = 0x2;
-pub const NLMSG_DONE: u16 = 0x3;
-
-pub const NLM_F_REQUEST: u16 = 0x01;
-pub const NLM_F_ACK: u16 = 0x04;
-pub const NLM_F_CREATE: u16 = 0x400;
-pub const NLM_F_APPEND: u16 = 0x800;
-//pub const NLM_F_EXCL: u16 = 0x200;
-pub const NLM_F_REPLACE: u16 = 0x100;
-pub const NLM_F_CAPPED: u16 = 0x100;
-pub const NLM_F_ACK_TLVS: u16 = 0x200;
-
-pub const NLA_F_NESTED: u16 = 1 << 15;
-//pub const NLA_F_NET_BYTEORDER: u16 = 1 << 14;
 
 // NFNL subsystems and batch control messages
 pub const NFNL_SUBSYS_NFTABLES: u16 = 10;
@@ -177,6 +164,10 @@ pub const NFT_PAYLOAD_TRANSPORT_HEADER: u32 = 2;
 
 pub const NFTA_LOOKUP_SET: u16 = 1;
 pub const NFTA_LOOKUP_SREG: u16 = 2;
+pub const NFTA_LOOKUP_SET_ID: u16 = 4;
+
+/// Name template that the kernel expands for an anonymous set.
+pub const ANON_SET_NAME: &str = "__set%d";
 
 pub const NFTA_CT_DREG: u16 = 1;
 pub const NFTA_CT_KEY: u16 = 2;
@@ -211,7 +202,3 @@ pub const NFTA_REJECT_ICMP_CODE: u16 = 2;
 pub const NFT_REJECT_TCP_RST: u32 = 1;
 pub const NFT_REJECT_ICMPX_UNREACH: u32 = 2;
 pub const NFT_REJECT_ICMPX_PORT_UNREACH: u8 = 1;
-
-// ExtAck attributes inside NLMSG_ERROR
-pub const NLMSGERR_ATTR_MSG: u16 = 1;
-pub const NLMSGERR_ATTR_OFFS: u16 = 2;

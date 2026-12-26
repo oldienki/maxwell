@@ -1,6 +1,5 @@
 mod error;
 pub mod htb;
-mod netlink;
 mod socket;
 
 pub use error::TcError;

@@ -1,19 +1,27 @@
-use std::io;
 use std::mem::{size_of, zeroed};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicU32, Ordering};
-use tokio::io::unix::AsyncFd;
 use tokio::sync::Mutex;
+
+use nlink_core::{
+    AsyncNetlinkSocket, NLM_F_ACK, NLM_F_CREATE, NLM_F_DUMP, NLM_F_REPLACE, NLM_F_REQUEST,
+    NLMSG_DONE, NLMSG_ERROR, NetlinkPod, NlError, NlMsgBuilder, NlMsgIter, NlaIter, SocketConfig,
+    parse_cstr, parse_nlmsg_done, parse_nlmsg_error, read_pod, replies_in_range,
+};
 
 use crate::error::TcError;
 use crate::htb::{
     HtbClassSpec, TC_H_MAJOR_1, TC_H_ROOT, TCA_HTB_CEIL64, TCA_HTB_CTAB, TCA_HTB_INIT,
     TCA_HTB_PARMS, TCA_HTB_RATE64, TCA_HTB_RTAB, TcHtbGlob, compute_htb_class,
 };
-use crate::netlink::{
-    IFLA_IFNAME, IFLA_MTU, NlMsgBuilder, NlMsgIter, NlaIter, TCA_KIND, TCA_OPTIONS, parse_cstr,
-    read_pod,
-};
+
+// TCA / IFLA attribute constants from linux/rtnetlink.h and linux/pkt_sched.h
+const IFLA_IFNAME: u16 = 3;
+const IFLA_MTU: u16 = 4;
+const TCA_KIND: u16 = 1;
+const TCA_OPTIONS: u16 = 2;
+
+/// Deletions per datagram. The kernel queues 1 ACK for each before the first `recv`, and
+/// `net.core.rmem_max` limits the queue: 500 ACKs already overflow it with the default limit.
+const DELETE_CHUNK: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkInfo {
@@ -59,148 +67,74 @@ pub struct TcMsg {
     pub tcm_info: u32,
 }
 
-fn open_rtnetlink_socket(groups: u32, rcvbuf_bytes: i32) -> io::Result<AsyncFd<OwnedFd>> {
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_NETLINK,
-            libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            libc::NETLINK_ROUTE,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-
-    let optval: libc::c_int = 1;
-    unsafe {
-        libc::setsockopt(
-            owned.as_raw_fd(),
-            libc::SOL_NETLINK,
-            libc::NETLINK_EXT_ACK,
-            (&optval as *const libc::c_int) as *const libc::c_void,
-            size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        libc::setsockopt(
-            owned.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            (&rcvbuf_bytes as *const libc::c_int) as *const libc::c_void,
-            size_of::<libc::c_int>() as libc::socklen_t,
-        );
-    }
-
-    let mut addr: libc::sockaddr_nl = unsafe { zeroed() };
-    addr.nl_family = libc::AF_NETLINK as u16;
-    addr.nl_pid = 0;
-    addr.nl_groups = groups;
-
-    let rc = unsafe {
-        libc::bind(
-            owned.as_raw_fd(),
-            (&addr as *const libc::sockaddr_nl) as *const libc::sockaddr,
-            size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    // SAFETY: `owned` is a valid, open file descriptor that remains open and
-    // returns the same raw fd for the entire lifetime of the `AsyncFd`.
-    Ok(unsafe { AsyncFd::register(owned) }?)
-}
+// SAFETY: `#[repr(C)]` with explicit padding fields, so the fields fill all 20 bytes.
+unsafe impl NetlinkPod for TcMsg {}
+const _: () = assert!(size_of::<TcMsg>() == 20);
 
 /// Request/Response `NETLINK_ROUTE` socket for managing links, qdiscs, and HTB classes.
 pub struct TcSocket {
-    fd: AsyncFd<OwnedFd>,
-    seq: AtomicU32,
+    sock: AsyncNetlinkSocket,
     io_lock: Mutex<()>,
 }
 
 impl TcSocket {
     pub fn connect() -> Result<Self, TcError> {
-        let fd = open_rtnetlink_socket(0, 1024 * 1024)?;
+        let sock = AsyncNetlinkSocket::open(
+            libc::NETLINK_ROUTE,
+            SocketConfig::request().with_rcvbuf(1024 * 1024),
+        )?;
         Ok(Self {
-            fd,
-            seq: AtomicU32::new(1),
+            sock,
             io_lock: Mutex::new(()),
         })
     }
 
     fn next_seq(&self) -> u32 {
-        self.seq.fetch_add(1, Ordering::Relaxed)
+        self.sock.next_seq()
     }
 
-    async fn send_bytes(&self, payload: &[u8]) -> Result<(), TcError> {
+    /// Discards everything that an earlier request left in the receive queue.
+    ///
+    /// Each read also advances an abandoned dump, which otherwise blocks new dumps with `EBUSY`.
+    /// Call with `io_lock` held, before the next `send`.
+    fn drain(&self) -> Result<(), TcError> {
+        let mut buf = vec![0u8; 32 * 1024];
         loop {
-            let mut guard = self.fd.writable().await?;
-            match guard.try_io(|inner| {
-                let rc = unsafe {
-                    libc::send(
-                        inner.get_ref().as_raw_fd(),
-                        payload.as_ptr() as *const libc::c_void,
-                        payload.len(),
-                        0,
-                    )
-                };
-                if rc < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(rc as usize)
-                }
-            }) {
-                Ok(res) => {
-                    res?;
-                    return Ok(());
-                }
-                Err(_would_block) => continue,
+            match self.sock.try_recv(&mut buf) {
+                Ok(Some(_)) | Err(NlError::Overrun) => {}
+                Ok(None) => return Ok(()),
+                Err(err) => return Err(err.into()),
             }
         }
     }
 
-    async fn recv_bytes(&self, buf: &mut [u8]) -> Result<usize, TcError> {
-        loop {
-            let mut guard = self.fd.readable().await?;
-            match guard.try_io(|inner| {
-                let rc = unsafe {
-                    libc::recv(
-                        inner.get_ref().as_raw_fd(),
-                        buf.as_mut_ptr() as *mut libc::c_void,
-                        buf.len(),
-                        0,
-                    )
-                };
-                if rc < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(rc as usize)
-                }
-            }) {
-                Ok(res) => return res.map_err(TcError::from),
-                Err(_would_block) => continue,
-            }
-        }
-    }
-
-    /// Sends a buffer of 1 or more `nlmsghdr` messages (with `NLM_F_ACK`) and awaits all ACKs.
-    async fn execute_ack_batch(&self, payload: &[u8], expected_acks: usize) -> Result<(), TcError> {
+    /// Sends `count` messages with `NLM_F_ACK`, numbered from `base_seq`, and awaits all ACKs.
+    async fn execute_ack_batch(
+        &self,
+        payload: &[u8],
+        base_seq: u32,
+        count: u32,
+    ) -> Result<(), TcError> {
         let _guard = self.io_lock.lock().await;
-        self.send_bytes(payload).await?;
+        self.drain()?;
+        self.sock.send(payload).await?;
 
         let mut buf = vec![0u8; 32 * 1024];
-        let mut acks_received = 0usize;
+        let mut acks_received = 0;
         let mut first_err: Option<TcError> = None;
 
-        while acks_received < expected_acks {
-            let n = self.recv_bytes(&mut buf).await?;
-            for item in NlMsgIter::new(&buf[..n]) {
+        while acks_received < count {
+            // An overrun returns here at once, because dropped ACKs never arrive.
+            let n = self.sock.recv(&mut buf).await?;
+            for item in replies_in_range(&buf[..n], base_seq, count) {
                 let (hdr, msg_payload) = item?;
-                if hdr.nlmsg_type == libc::NLMSG_ERROR as u16 {
-                    let err_code = unsafe { read_pod::<i32>(msg_payload)? };
+                if hdr.nlmsg_type == NLMSG_ERROR {
+                    let ext_ack = parse_nlmsg_error(&hdr, msg_payload)?;
                     acks_received += 1;
-                    if err_code != 0 && first_err.is_none() {
-                        first_err = Some(TcError::from_errno(err_code));
+                    if let Some(ack) = ext_ack
+                        && first_err.is_none()
+                    {
+                        first_err = Some(TcError::from_ext_ack(ack));
                     }
                 }
             }
@@ -216,41 +150,32 @@ impl TcSocket {
     /// Queries link state by interface name (`RTM_GETLINK`).
     pub async fn get_link_by_name(&self, name: &str) -> Result<Option<LinkInfo>, TcError> {
         let _guard = self.io_lock.lock().await;
+        self.drain()?;
         let seq = self.next_seq();
 
         let mut b = NlMsgBuilder::with_capacity(128);
-        let msg = b.begin_msg(
-            libc::RTM_GETLINK,
-            (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16,
-            seq,
-            0,
-        );
+        let msg = b.begin_msg(libc::RTM_GETLINK, NLM_F_REQUEST | NLM_F_ACK, seq, 0);
         let ifi: libc::ifinfomsg = unsafe { zeroed() };
         b.put_pod(&ifi);
         b.put_attr_strz(IFLA_IFNAME, name);
         b.end_msg(msg);
 
-        self.send_bytes(&b.into_vec()).await?;
+        self.sock.send(&b.into_vec()).await?;
 
         let mut buf = vec![0u8; 32 * 1024];
         let mut result: Option<LinkInfo> = None;
 
         loop {
-            let n = self.recv_bytes(&mut buf).await?;
-            for item in NlMsgIter::new(&buf[..n]) {
+            let n = self.sock.recv(&mut buf).await?;
+            for item in replies_in_range(&buf[..n], seq, 1) {
                 let (hdr, payload) = item?;
-                match hdr.nlmsg_type as i32 {
-                    x if x == libc::NLMSG_ERROR => {
-                        let code = unsafe { read_pod::<i32>(payload)? };
-                        if code == 0 {
-                            return Ok(result);
-                        } else if code.abs() == libc::ENODEV {
-                            return Ok(None);
-                        } else {
-                            return Err(TcError::from_errno(code));
-                        }
-                    }
-                    x if x == libc::RTM_NEWLINK as i32 => {
+                match hdr.nlmsg_type {
+                    NLMSG_ERROR => match parse_nlmsg_error(&hdr, payload)? {
+                        None => return Ok(result),
+                        Some(ack) if ack.errno == libc::ENODEV => return Ok(None),
+                        Some(ack) => return Err(TcError::from_ext_ack(ack)),
+                    },
+                    x if x == libc::RTM_NEWLINK => {
                         result = Some(parse_link_msg(payload)?);
                     }
                     _ => {}
@@ -269,17 +194,18 @@ impl TcSocket {
         let mut b = NlMsgBuilder::with_capacity(256);
         let msg = b.begin_msg(
             libc::RTM_NEWQDISC,
-            (libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_CREATE | libc::NLM_F_REPLACE)
-                as u16,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
             seq,
             0,
         );
 
-        let mut tcm: TcMsg = unsafe { zeroed() };
-        tcm.tcm_family = libc::AF_UNSPEC as u8;
-        tcm.tcm_ifindex = ifindex as i32;
-        tcm.tcm_handle = TC_H_MAJOR_1;
-        tcm.tcm_parent = TC_H_ROOT;
+        let tcm = TcMsg {
+            tcm_family: libc::AF_UNSPEC as u8,
+            tcm_ifindex: ifindex as i32,
+            tcm_handle: TC_H_MAJOR_1,
+            tcm_parent: TC_H_ROOT,
+            ..TcMsg::default()
+        };
         b.put_pod(&tcm);
 
         b.put_attr_strz(TCA_KIND, "htb");
@@ -289,7 +215,7 @@ impl TcSocket {
         b.end_nested(opts);
         b.end_msg(msg);
 
-        match self.execute_ack_batch(&b.into_vec(), 1).await {
+        match self.execute_ack_batch(&b.into_vec(), seq, 1).await {
             Ok(()) => Ok(()),
             Err(TcError::Kernel { code, .. })
                 if code == libc::EINVAL && self.has_htb_root(ifindex).await? =>
@@ -303,40 +229,42 @@ impl TcSocket {
     /// Checks whether a root `htb 1:` qdisc is installed on the interface.
     pub async fn has_htb_root(&self, ifindex: u32) -> Result<bool, TcError> {
         let _guard = self.io_lock.lock().await;
+        self.drain()?;
         let seq = self.next_seq();
 
         let mut b = NlMsgBuilder::with_capacity(96);
-        let msg = b.begin_msg(
-            libc::RTM_GETQDISC,
-            (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16,
-            seq,
-            0,
-        );
-        let mut tcm: TcMsg = unsafe { zeroed() };
-        tcm.tcm_family = libc::AF_UNSPEC as u8;
-        tcm.tcm_ifindex = ifindex as i32;
+        let msg = b.begin_msg(libc::RTM_GETQDISC, NLM_F_REQUEST | NLM_F_DUMP, seq, 0);
+        let tcm = TcMsg {
+            tcm_family: libc::AF_UNSPEC as u8,
+            tcm_ifindex: ifindex as i32,
+            ..TcMsg::default()
+        };
         b.put_pod(&tcm);
         b.end_msg(msg);
 
-        self.send_bytes(&b.into_vec()).await?;
+        self.sock.send(&b.into_vec()).await?;
 
         let mut buf = vec![0u8; 32 * 1024];
         let mut found = false;
 
         loop {
-            let n = self.recv_bytes(&mut buf).await?;
-            for item in NlMsgIter::new(&buf[..n]) {
+            let n = self.sock.recv(&mut buf).await?;
+            for item in replies_in_range(&buf[..n], seq, 1) {
                 let (hdr, payload) = item?;
-                match hdr.nlmsg_type as i32 {
-                    x if x == libc::NLMSG_DONE => return Ok(found),
-                    x if x == libc::NLMSG_ERROR => {
-                        let code = unsafe { read_pod::<i32>(payload)? };
-                        if code != 0 {
-                            return Err(TcError::from_errno(code));
+                match hdr.nlmsg_type {
+                    NLMSG_DONE => {
+                        if let Some(ack) = parse_nlmsg_done(&hdr, payload)? {
+                            return Err(TcError::from_ext_ack(ack));
                         }
                         return Ok(found);
                     }
-                    x if x == libc::RTM_NEWQDISC as i32 => {
+                    NLMSG_ERROR => {
+                        if let Some(ack) = parse_nlmsg_error(&hdr, payload)? {
+                            return Err(TcError::from_ext_ack(ack));
+                        }
+                        return Ok(found);
+                    }
+                    x if x == libc::RTM_NEWQDISC => {
                         let tcm = unsafe { read_pod::<TcMsg>(payload)? };
                         if tcm.tcm_ifindex as u32 == ifindex
                             && tcm.tcm_parent == TC_H_ROOT
@@ -371,16 +299,17 @@ impl TcSocket {
 
         let msg = b.begin_msg(
             libc::RTM_NEWTCLASS,
-            (libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_CREATE | libc::NLM_F_REPLACE)
-                as u16,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
             seq,
             0,
         );
-        let mut tcm: TcMsg = unsafe { zeroed() };
-        tcm.tcm_family = libc::AF_UNSPEC as u8;
-        tcm.tcm_ifindex = ifindex as i32;
-        tcm.tcm_parent = parent_handle;
-        tcm.tcm_handle = class_handle;
+        let tcm = TcMsg {
+            tcm_family: libc::AF_UNSPEC as u8,
+            tcm_ifindex: ifindex as i32,
+            tcm_parent: parent_handle,
+            tcm_handle: class_handle,
+            ..TcMsg::default()
+        };
         b.put_pod(&tcm);
 
         b.put_attr_strz(TCA_KIND, "htb");
@@ -411,7 +340,7 @@ impl TcSocket {
         let seq = self.next_seq();
         let mut b = NlMsgBuilder::with_capacity(2304);
         Self::append_htb_class_msg(&mut b, seq, ifindex, &spec, &computed);
-        self.execute_ack_batch(&b.into_vec(), 1).await
+        self.execute_ack_batch(&b.into_vec(), seq, 1).await
     }
 
     /// Creates or updates class `1:<class_id>` and attaches a leaf `fq_codel` qdisc in one batch.
@@ -419,8 +348,8 @@ impl TcSocket {
         let computed = compute_htb_class(&spec)?;
         let class_handle = TC_H_MAJOR_1 | (spec.class_id as u32);
 
-        let seq1 = self.next_seq();
-        let seq2 = self.next_seq();
+        let seq1 = self.sock.alloc_seq_range(2);
+        let seq2 = seq1.wrapping_add(1);
         let mut b = NlMsgBuilder::with_capacity(2560);
 
         // 1. RTM_NEWTCLASS (1:<class_id> under parent 1: or 1:<parent_class_id>)
@@ -429,72 +358,90 @@ impl TcSocket {
         // 2. RTM_NEWQDISC (leaf fq_codel under parent 1:<class_id>)
         let msg2 = b.begin_msg(
             libc::RTM_NEWQDISC,
-            (libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_CREATE | libc::NLM_F_REPLACE)
-                as u16,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
             seq2,
             0,
         );
-        let mut tcm2: TcMsg = unsafe { zeroed() };
-        tcm2.tcm_family = libc::AF_UNSPEC as u8;
-        tcm2.tcm_ifindex = ifindex as i32;
-        tcm2.tcm_parent = class_handle;
-        tcm2.tcm_handle = 0; // auto-assigned by kernel
+        let tcm2 = TcMsg {
+            tcm_family: libc::AF_UNSPEC as u8,
+            tcm_ifindex: ifindex as i32,
+            tcm_parent: class_handle,
+            tcm_handle: 0, // auto-assigned by kernel
+            ..TcMsg::default()
+        };
         b.put_pod(&tcm2);
         b.put_attr_strz(TCA_KIND, "fq_codel");
         b.end_msg(msg2);
 
-        self.execute_ack_batch(&b.into_vec(), 2).await
+        self.execute_ack_batch(&b.into_vec(), seq1, 2).await
     }
 
     /// Deletes class `1:<class_id>` (along with its child `fq_codel`), regardless of its parent.
     pub async fn delete_htb_class(&self, ifindex: u32, class_id: u16) -> Result<(), TcError> {
         let seq = self.next_seq();
         let mut b = NlMsgBuilder::with_capacity(96);
-        let msg = b.begin_msg(
-            libc::RTM_DELTCLASS,
-            (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16,
-            seq,
-            0,
-        );
+        let msg = b.begin_msg(libc::RTM_DELTCLASS, NLM_F_REQUEST | NLM_F_ACK, seq, 0);
 
-        let mut tcm: TcMsg = unsafe { zeroed() };
-        tcm.tcm_family = libc::AF_UNSPEC as u8;
-        tcm.tcm_ifindex = ifindex as i32;
-        tcm.tcm_parent = 0;
-        tcm.tcm_handle = TC_H_MAJOR_1 | (class_id as u32);
+        let tcm = TcMsg {
+            tcm_family: libc::AF_UNSPEC as u8,
+            tcm_ifindex: ifindex as i32,
+            tcm_parent: 0,
+            tcm_handle: TC_H_MAJOR_1 | (class_id as u32),
+            ..TcMsg::default()
+        };
         b.put_pod(&tcm);
         b.end_msg(msg);
 
-        self.execute_ack_batch(&b.into_vec(), 1).await
+        self.execute_ack_batch(&b.into_vec(), seq, 1).await
     }
 
-    /// Batch-deletes multiple classes on an interface in a single `send()` syscall.
+    /// Batch-deletes multiple classes on an interface, in the order of `class_ids`.
+    ///
+    /// The requests go out in datagrams of up to 128 messages, so another task can run between
+    /// 2 datagrams. A [`TcError::Kernel`] does not stop the batch: the remaining classes are
+    /// still deleted, and the first such error returns at the end. Any other error returns at
+    /// once, and the classes of later datagrams stay.
     pub async fn delete_htb_classes_batch(
         &self,
         ifindex: u32,
         class_ids: &[u16],
     ) -> Result<(), TcError> {
-        if class_ids.is_empty() {
-            return Ok(());
+        let mut first_err = None;
+        for chunk in class_ids.chunks(DELETE_CHUNK) {
+            match self.delete_htb_classes_chunk(ifindex, chunk).await {
+                Ok(()) => {}
+                Err(err @ TcError::Kernel { .. }) => {
+                    first_err.get_or_insert(err);
+                }
+                Err(err) => return Err(err),
+            }
         }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Deletes up to [`DELETE_CHUNK`] classes with 1 datagram.
+    async fn delete_htb_classes_chunk(
+        &self,
+        ifindex: u32,
+        class_ids: &[u16],
+    ) -> Result<(), TcError> {
         let mut b = NlMsgBuilder::with_capacity(class_ids.len() * 64);
-        for &cid in class_ids {
-            let seq = self.next_seq();
-            let msg = b.begin_msg(
-                libc::RTM_DELTCLASS,
-                (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16,
-                seq,
-                0,
-            );
-            let mut tcm: TcMsg = unsafe { zeroed() };
-            tcm.tcm_family = libc::AF_UNSPEC as u8;
-            tcm.tcm_ifindex = ifindex as i32;
-            tcm.tcm_parent = 0;
-            tcm.tcm_handle = TC_H_MAJOR_1 | (cid as u32);
+        let count = class_ids.len() as u32;
+        let base_seq = self.sock.alloc_seq_range(count);
+        for (offset, &cid) in (0u32..).zip(class_ids) {
+            let seq = base_seq.wrapping_add(offset);
+            let msg = b.begin_msg(libc::RTM_DELTCLASS, NLM_F_REQUEST | NLM_F_ACK, seq, 0);
+            let tcm = TcMsg {
+                tcm_family: libc::AF_UNSPEC as u8,
+                tcm_ifindex: ifindex as i32,
+                tcm_parent: 0,
+                tcm_handle: TC_H_MAJOR_1 | (cid as u32),
+                ..TcMsg::default()
+            };
             b.put_pod(&tcm);
             b.end_msg(msg);
         }
-        self.execute_ack_batch(&b.into_vec(), class_ids.len()).await
+        self.execute_ack_batch(&b.into_vec(), base_seq, count).await
     }
 
     /// Returns all minor `class_id` values directly under `1:` (`1..=0xFFFE`) on the interface.
@@ -513,40 +460,42 @@ impl TcSocket {
         ifindex: u32,
     ) -> Result<Vec<HtbObservedClass>, TcError> {
         let _guard = self.io_lock.lock().await;
+        self.drain()?;
         let seq = self.next_seq();
 
         let mut b = NlMsgBuilder::with_capacity(96);
-        let msg = b.begin_msg(
-            libc::RTM_GETTCLASS,
-            (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16,
-            seq,
-            0,
-        );
-        let mut tcm: TcMsg = unsafe { zeroed() };
-        tcm.tcm_family = libc::AF_UNSPEC as u8;
-        tcm.tcm_ifindex = ifindex as i32;
+        let msg = b.begin_msg(libc::RTM_GETTCLASS, NLM_F_REQUEST | NLM_F_DUMP, seq, 0);
+        let tcm = TcMsg {
+            tcm_family: libc::AF_UNSPEC as u8,
+            tcm_ifindex: ifindex as i32,
+            ..TcMsg::default()
+        };
         b.put_pod(&tcm);
         b.end_msg(msg);
 
-        self.send_bytes(&b.into_vec()).await?;
+        self.sock.send(&b.into_vec()).await?;
 
         let mut buf = vec![0u8; 32 * 1024];
         let mut classes = Vec::new();
 
         loop {
-            let n = self.recv_bytes(&mut buf).await?;
-            for item in NlMsgIter::new(&buf[..n]) {
+            let n = self.sock.recv(&mut buf).await?;
+            for item in replies_in_range(&buf[..n], seq, 1) {
                 let (hdr, payload) = item?;
-                match hdr.nlmsg_type as i32 {
-                    x if x == libc::NLMSG_DONE => return Ok(classes),
-                    x if x == libc::NLMSG_ERROR => {
-                        let code = unsafe { read_pod::<i32>(payload)? };
-                        if code != 0 {
-                            return Err(TcError::from_errno(code));
+                match hdr.nlmsg_type {
+                    NLMSG_DONE => {
+                        if let Some(ack) = parse_nlmsg_done(&hdr, payload)? {
+                            return Err(TcError::from_ext_ack(ack));
                         }
                         return Ok(classes);
                     }
-                    x if x == libc::RTM_NEWTCLASS as i32 => {
+                    NLMSG_ERROR => {
+                        if let Some(ack) = parse_nlmsg_error(&hdr, payload)? {
+                            return Err(TcError::from_ext_ack(ack));
+                        }
+                        return Ok(classes);
+                    }
+                    x if x == libc::RTM_NEWTCLASS => {
                         let tcm = unsafe { read_pod::<TcMsg>(payload)? };
                         if tcm.tcm_ifindex as u32 == ifindex
                             && (tcm.tcm_handle & 0xFFFF_0000) == TC_H_MAJOR_1
@@ -580,7 +529,7 @@ impl TcSocket {
 
 /// Multicast `NETLINK_ROUTE` socket subscribed to `RTMGRP_LINK | RTMGRP_TC`.
 pub struct TcMonitor {
-    fd: AsyncFd<OwnedFd>,
+    sock: AsyncNetlinkSocket,
     pending: Vec<TcEvent>,
     cursor: usize,
     buf: Vec<u8>,
@@ -589,9 +538,12 @@ pub struct TcMonitor {
 impl TcMonitor {
     pub fn connect() -> Result<Self, TcError> {
         let groups = (libc::RTMGRP_LINK | libc::RTMGRP_TC) as u32;
-        let fd = open_rtnetlink_socket(groups, 2 * 1024 * 1024)?;
+        let sock = AsyncNetlinkSocket::open(
+            libc::NETLINK_ROUTE,
+            SocketConfig::monitor(groups, 2 * 1024 * 1024),
+        )?;
         Ok(Self {
-            fd,
+            sock,
             pending: Vec::new(),
             cursor: 0,
             buf: vec![0u8; 32 * 1024],
@@ -610,31 +562,7 @@ impl TcMonitor {
                 return Ok(ev);
             }
 
-            let n = loop {
-                let mut guard = self.fd.readable().await?;
-                match guard.try_io(|inner| {
-                    let rc = unsafe {
-                        libc::recv(
-                            inner.get_ref().as_raw_fd(),
-                            self.buf.as_mut_ptr() as *mut libc::c_void,
-                            self.buf.len(),
-                            0,
-                        )
-                    };
-                    if rc < 0 {
-                        Err(io::Error::last_os_error())
-                    } else {
-                        Ok(rc as usize)
-                    }
-                }) {
-                    Ok(Ok(n)) => break n,
-                    Ok(Err(e)) if e.raw_os_error() == Some(libc::ENOBUFS) => {
-                        return Err(TcError::Overrun);
-                    }
-                    Ok(Err(e)) => return Err(TcError::Io(e)),
-                    Err(_would_block) => continue,
-                }
-            };
+            let n = self.sock.recv(&mut self.buf).await?;
 
             for item in NlMsgIter::new(&self.buf[..n]) {
                 let (hdr, payload) = item?;
@@ -717,9 +645,39 @@ mod tests {
         b.put_pod(&ifi);
         b.put_attr_strz(IFLA_IFNAME, name);
         if let Some(mtu) = mtu_bytes {
-            b.put_attr(crate::netlink::IFLA_MTU, mtu);
+            b.put_attr(IFLA_MTU, mtu);
         }
         b.into_vec()
+    }
+
+    /// Sends a request and leaves its reply queued, as a cancelled operation does.
+    async fn abandon_request(sock: &TcSocket, msg_type: u16, flags: u16, payload: &[u8]) {
+        let mut b = NlMsgBuilder::with_capacity(64);
+        let msg = b.begin_msg(msg_type, flags, 1000, 0);
+        b.put_bytes(payload);
+        b.end_msg(msg);
+        sock.sock.send(&b.into_vec()).await.expect("send");
+    }
+
+    #[tokio::test]
+    async fn stale_error_reply_is_not_taken_by_the_next_request() {
+        let sock = TcSocket::connect().expect("AF_NETLINK socket opens without root");
+        // Deleting a class that does not exist on `lo` fails with or without privileges.
+        let mut tcm = [0u8; size_of::<TcMsg>()];
+        tcm[4..8].copy_from_slice(&1i32.to_ne_bytes());
+        abandon_request(&sock, libc::RTM_DELTCLASS, NLM_F_REQUEST | NLM_F_ACK, &tcm).await;
+
+        let lo = sock.get_link_by_name("lo").await.expect("own reply only");
+        assert_eq!(lo.expect("loopback exists").name, "lo");
+    }
+
+    #[tokio::test]
+    async fn abandoned_dump_is_finished_before_the_next_request() {
+        let sock = TcSocket::connect().expect("AF_NETLINK socket opens without root");
+        let ifi = [0u8; size_of::<libc::ifinfomsg>()];
+        abandon_request(&sock, libc::RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP, &ifi).await;
+
+        assert!(!sock.has_htb_root(1).await.expect("no EBUSY"));
     }
 
     #[test]
